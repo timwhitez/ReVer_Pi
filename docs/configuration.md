@@ -79,8 +79,8 @@ reverpi prefix-cache-audit --run RUN_DIR [--compare] [--out AUDIT_JSON]
 ### Online projection admission
 
 `mode: off` is always admitted, and the protocol-only `mock` Provider is admitted for local checks.
-A **live** Provider with `mode: observe` or `apply` must pass one of two admission profiles, checked
-before any file is created or request is sent:
+A **live** Provider with `mode: observe`, `apply`, or `ingress_freeze` must pass one of two admission
+profiles, checked before any file is created or request is sent:
 
 | Profile | Admits | Status |
 |---|---|---|

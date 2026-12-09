@@ -258,6 +258,7 @@ def execute(args):
             audit_gateway_run,
             audit_request_sequence,
             compare_projection_policies,
+            filter_entries_by_cell,
             load_requests_file,
             synthetic_multi_turn_trajectory,
         )
@@ -285,9 +286,12 @@ def execute(args):
                 full_exposures=args.full_exposures,
                 keep_recent_results=args.keep_recent_results,
                 unit=args.unit,
+                ledger_path=Path(args.ledger) if args.ledger else None,
+                cell=args.cell,
             )
         else:
-            entries = load_requests_file(Path(args.input))
+            entries = filter_entries_by_cell(load_requests_file(Path(args.input)), args.cell)
+            ledger_path = Path(args.ledger) if args.ledger else None
             if args.compare:
                 report = compare_projection_policies(
                     entries,
@@ -297,12 +301,14 @@ def execute(args):
                     full_exposures=args.full_exposures,
                     keep_recent_results=args.keep_recent_results,
                     unit=args.unit,
+                    ledger_path=ledger_path,
+                    cell=args.cell,
                 )
             else:
                 report = audit_request_sequence(
                     entries,
                     unit=args.unit,
-                    ledger_path=Path(args.ledger) if args.ledger else None,
+                    ledger_path=ledger_path,
                     cell=args.cell,
                 )
         if args.out:

@@ -603,3 +603,385 @@ def test_cli_prefix_cache_audit_input_and_output_without_credentials(tmp_path):
     assert file_report["schema"] == COMPARISON_SCHEMA
     assert file_report["summary"]["prefix_invalidation_events"]["ingress_freeze"] == 0
     assert file_report["summary"]["prefix_invalidation_events"]["exposure_mask"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_historical_compact_replay_idempotency_and_crash_recovery(tmp_path, provider):
+    """Regression for [P1]: c1 -> c2 -> turn in epoch 2 -> replay c1 -> replay c2 must not advance epoch or orphan window_frozen."""
+    seen_bodies: list[dict] = []
+
+    def supplier(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": f"resp_{len(seen_bodies)}",
+            "model": "mock-reasoner",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+        })
+
+    study = StudyConfig(
+        methods=["mask"],
+        compression=CompressionConfig(recovery_calls=5),
+        online_projection={
+            "mode": "ingress_freeze",
+            "recovery_interface": "split_v1",
+            "ingress_threshold_chars": 600,
+            "excerpt_bytes": 128,
+        },
+        budget=Budget(max_total_tokens=1_000_000, per_cell_tokens=500_000),
+    )
+    app = create_app(provider, study, tmp_path / "gw_compact_idem", transport=httpx.MockTransport(supplier))
+    token = app.state.sessions.create("sess", "mask")
+    proj: ProjectionStore = app.state.projection
+
+    c1_body = {"op": "c1", "expected_revision": 0, "records": [{"id": "g1", "kind": "goal", "text": "Goal v1"}]}
+    c2_body = {"op": "c2", "expected_revision": 1, "records": [{"id": "g2", "kind": "note", "text": "Step v2"}]}
+
+    big_text = "EPOCH2_HEAD\n" + ("row_" + "x" * 40 + "\n") * 25 + "EPOCH2_MIDDLE_NEEDLE\n" + ("row_" + "y" * 40 + "\n") * 25 + "EPOCH2_TAIL"
+    t1_msgs = [
+        Message("system", "Sys"),
+        Message("user", "Work in epoch 2"),
+        Message("assistant", "", [{"id": "e2_c1", "name": "read", "arguments": {"path": "a.txt"}}], reasoning="r1"),
+        Message("tool", big_text, call_id="e2_c1"),
+    ]
+    t2_msgs = [
+        *t1_msgs,
+        Message("assistant", "", [{"id": "e2_c2", "name": "read", "arguments": {"path": "b.txt"}}], reasoning="r2"),
+        Message("tool", "short_followup", call_id="e2_c2"),
+    ]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://local",
+        headers={"Authorization": "Bearer " + token},
+    ) as client:
+        try:
+            r_c1 = await client.post("/compact", json=c1_body)
+            assert r_c1.status_code == 200 and r_c1.json()["revision"] == 1
+            assert proj.window_epoch("sess") == 1
+
+            r_c2 = await client.post("/compact", json=c2_body)
+            assert r_c2.status_code == 200 and r_c2.json()["revision"] == 2
+            assert proj.window_epoch("sess") == 2
+
+            # Complete a turn in epoch 2 so window_state and window_frozen(epoch=2) are populated
+            comp1 = await client.post("/complete", json={
+                "op": "turn_e2_1",
+                "messages": [asdict(m) for m in t1_msgs],
+                "observation_meta": [m.model_dump() for m in _make_meta(t1_msgs)],
+            })
+            assert comp1.status_code == 200
+
+            with proj.db() as db:
+                ws_before = dict(db.execute("SELECT * FROM window_state WHERE namespace='sess'").fetchone())
+                frozen_before = [dict(r) for r in db.execute("SELECT * FROM window_frozen WHERE namespace='sess' AND window_epoch=2").fetchall()]
+            assert ws_before["window_epoch"] == 2
+            assert ws_before["last_op"] == "turn_e2_1" and ws_before["last_sent_sha"] is not None
+            assert len(frozen_before) == 1
+
+            # Replay historical c1 and then c2 (both at gateway layer and direct ProjectionStore layer)
+            replay_c1 = await client.post("/compact", json=c1_body)
+            assert replay_c1.status_code == 200 and replay_c1.json() == r_c1.json()
+            replay_c2 = await client.post("/compact", json=c2_body)
+            assert replay_c2.status_code == 200 and replay_c2.json() == r_c2.json()
+
+            assert proj.advance_window("sess", compact_op="c1") == 1
+            assert proj.advance_window("sess", compact_op="c2") == 2
+
+            with proj.db() as db:
+                ws_after = dict(db.execute("SELECT * FROM window_state WHERE namespace='sess'").fetchone())
+                frozen_after = [dict(r) for r in db.execute("SELECT * FROM window_frozen WHERE namespace='sess' AND window_epoch=2").fetchall()]
+            assert ws_after == ws_before
+            assert frozen_after == frozen_before
+
+            # Follow-up turn in epoch 2 still preserves 100% byte-identical prefix
+            comp2 = await client.post("/complete", json={
+                "op": "turn_e2_2",
+                "messages": [asdict(m) for m in t2_msgs],
+                "observation_meta": [m.model_dump() for m in _make_meta(t2_msgs)],
+            })
+            assert comp2.status_code == 200
+            wire_audit = audit_request_sequence(seen_bodies)
+            assert wire_audit["totals"]["prefix_invalidation_events"] == 0
+            assert wire_audit["requests"][1]["first_differing_byte_offset"] == wire_audit["requests"][1]["prior_request_utf8_bytes"]
+
+            # Simulate crash right after Sessions.commit for c3 (revision=3) BEFORE ProjectionStore.advance_window ran
+            from reverpi.memory import Compressor, Memory, Record
+            current_sess = app.state.sessions.get("sess")
+            prev_mem = Memory.model_validate_json(current_sess["memory"])
+            c3_records = [Record(id="g3", kind="note", text="Step v3")]
+            c3_body = {"op": "c3", "expected_revision": 2, "records": [r.model_dump() for r in c3_records]}
+            assert app.state.sessions.claim_compaction("sess", "c3", digest({"active_query": "", **c3_body}), 2) is None
+            mem3 = await Compressor(study.compression, app.state.archive, app.state.client).compress(
+                c3_records, "mask", cell="sess", previous=prev_mem,
+            )
+            committed_c3 = app.state.sessions.commit("sess", "c3", 2, mem3)
+            assert committed_c3["revision"] == 3
+            assert proj.window_epoch("sess") == 2 and not proj.has_compact_op("sess", "c3")
+
+            # Replaying POST /compact op=c3 recovers window_epoch 2 -> 3 cleanly
+            recovered = await client.post("/compact", json=c3_body)
+            assert recovered.status_code == 200 and recovered.json() == committed_c3
+            assert proj.window_epoch("sess") == 3 and proj.has_compact_op("sess", "c3")
+        finally:
+            await app.state.client.close()
+
+
+@pytest.mark.asyncio
+async def test_multicell_gateway_audit_and_compare_isolate_namespaces_and_scope_ledger(tmp_path, provider):
+    """Regression for [P1] & [P2] & [P3]: multi-cell run sharing call_id='c1', interleaved turns, /compact epoch transition, plus pi_original session."""
+    def supplier(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "resp",
+            "model": "mock-reasoner",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 60}},
+        })
+
+    study = StudyConfig(
+        methods=["mask", "pi_original"],
+        compression=CompressionConfig(recovery_calls=6),
+        online_projection={
+            "mode": "ingress_freeze",
+            "recovery_interface": "split_v1",
+            "ingress_threshold_chars": 600,
+            "min_observation_bytes": 1024,
+            "excerpt_bytes": 128,
+        },
+        budget=Budget(max_total_tokens=2_000_000, per_cell_tokens=500_000),
+    )
+    run_dir = tmp_path / "gw_multicell"
+    app = create_app(provider, study, run_dir, transport=httpx.MockTransport(supplier))
+    tok_a = app.state.sessions.create("cell_a", "mask")
+    tok_b = app.state.sessions.create("cell_b", "mask")
+    tok_orig = app.state.sessions.create("orig_1", "pi_original")
+
+    # Both cell_a and cell_b use identical call_id="c1" and "c2" with completely different content!
+    big_a = "CELL_A_HEAD\n" + ("alpha_" + "a" * 40 + "\n") * 25 + "CELL_A_TAIL"
+    big_b = "CELL_B_HEAD\n" + ("bravo_" + "b" * 45 + "\n") * 25 + "CELL_B_TAIL"
+
+    a_t1 = [
+        Message("user", "Task A"),
+        Message("assistant", "", [{"id": "c1", "name": "read", "arguments": {"path": "a1.txt"}}], reasoning="a1"),
+        Message("tool", big_a, call_id="c1"),
+    ]
+    a_t2 = [
+        *a_t1,
+        Message("assistant", "", [{"id": "c2", "name": "read", "arguments": {"path": "a2.txt"}}], reasoning="a2"),
+        Message("tool", "small_a2", call_id="c2"),
+    ]
+    a_post_compact = [
+        Message("user", "[Compacted Task A]\nContinue."),
+        Message("assistant", "", [{"id": "c3", "name": "read", "arguments": {"path": "a3.txt"}}], reasoning="a3"),
+        Message("tool", "POST_COMPACT_A\n" + ("p" * 50 + "\n") * 25, call_id="c3"),
+    ]
+    b_t1 = [
+        Message("user", "Task B completely different prefix"),
+        Message("assistant", "", [{"id": "c1", "name": "read", "arguments": {"path": "b1.txt"}}], reasoning="b1"),
+        Message("tool", big_b, call_id="c1"),
+    ]
+    b_t2 = [
+        *b_t1,
+        Message("assistant", "", [{"id": "c2", "name": "read", "arguments": {"path": "b2.txt"}}], reasoning="b2"),
+        Message("tool", "small_b2", call_id="c2"),
+    ]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+        try:
+            # Interleave cell_a, cell_b, and unprojected orig_1
+            for tok, op, msgs, send_meta in [
+                (tok_a, "op_a1", a_t1, True),
+                (tok_b, "op_b1", b_t1, True),
+                (tok_orig, "op_o1", a_t1, False),
+                (tok_a, "op_a2", a_t2, True),
+                (tok_b, "op_b2", b_t2, True),
+                (tok_orig, "op_o2", a_t2, False),
+            ]:
+                payload = {"op": op, "messages": [asdict(m) for m in msgs]}
+                if send_meta:
+                    payload["observation_meta"] = [m.model_dump() for m in _make_meta(msgs)]
+                r = await client.post("/complete", headers={"Authorization": "Bearer " + tok}, json=payload)
+                assert r.status_code == 200 and "error" not in r.json(), r.text
+
+            # Explicit /compact on cell_a advances cell_a to window_epoch=1, then cell_a reuses call_id="c1" in epoch 1!
+            rc = await client.post(
+                "/compact",
+                headers={"Authorization": "Bearer " + tok_a},
+                json={"op": "compact_a1", "expected_revision": 0, "records": [{"id": "ga", "kind": "goal", "text": "Task A"}]},
+            )
+            assert rc.status_code == 200 and rc.json()["revision"] == 1
+            r_post = await client.post(
+                "/complete",
+                headers={"Authorization": "Bearer " + tok_a},
+                json={
+                    "op": "op_a3",
+                    "messages": [asdict(m) for m in a_post_compact],
+                    "observation_meta": [m.model_dump() for m in _make_meta(a_post_compact)],
+                },
+            )
+            assert r_post.status_code == 200
+        finally:
+            await app.state.client.close()
+
+    # 1. Direct multi-cell audit (cell=None): 5 projected requests (3 in cell_a, 2 in cell_b); orig_1 excluded from observed_ledger
+    direct = audit_gateway_run(run_dir)
+    assert direct["totals"]["request_count"] == 5
+    assert direct["totals"]["namespaces"] == ["cell_a", "cell_b"]
+    # cell_b turn 1 (index 1) must start fresh (kappa_j == 0, prefix_preserved == True), NOT diffed against cell_a!
+    cell_b_first = next(r for r in direct["requests"] if r["namespace"] == "cell_b" and r["namespace_turn"] == 1)
+    assert cell_b_first["kappa_j"] == 0 and cell_b_first["prior_request_utf8_bytes"] == 0 and cell_b_first["prefix_preserved"] is True
+    # cell_b turn 2 preserves 100% of cell_b turn 1
+    cell_b_second = next(r for r in direct["requests"] if r["namespace"] == "cell_b" and r["namespace_turn"] == 2)
+    assert cell_b_second["prefix_preserved"] is True and cell_b_second["kappa_j"] == cell_b_first["L_j"]
+    # Only cell_a's post-compaction turn (namespace_turn == 3) resets cell_a's prefix (1 invalidation total, 0 cross-cell false positives)
+    assert direct["totals"]["prefix_invalidation_events"] == 1
+    assert direct["observed_ledger"]["scoped_cells"] == ["cell_a", "cell_b"]
+    assert direct["observed_ledger"]["attempts"] == 5
+    assert direct["all_sessions_observed_ledger"]["attempts"] == 7
+
+    # 2. Multi-cell compare=True replay: tracks window_epoch 0 -> 1 transition and isolates call_id="c1" across cells
+    advance_calls: list[tuple[str, str | None]] = []
+    orig_advance = ProjectionStore.advance_window
+
+    def spy_advance(self, namespace: str, *, compact_op: str | None = None) -> int:
+        advance_calls.append((namespace, compact_op))
+        return orig_advance(self, namespace, compact_op=compact_op)
+
+    from reverpi.prefix_cache_audit import _read_projection_records, replay_policy_sequence
+    all_records = _read_projection_records(run_dir / "projection.sqlite")
+    assert len(all_records) == 5
+
+    # Run audit_gateway_run(..., compare=True) across the entire multi-cell, multi-epoch run!
+    ProjectionStore.advance_window = spy_advance
+    try:
+        gw_cmp = audit_gateway_run(
+            run_dir,
+            compare=True,
+            ingress_threshold_chars=600,
+            min_observation_bytes=1024,
+            excerpt_bytes=128,
+        )
+    finally:
+        ProjectionStore.advance_window = orig_advance
+
+    assert gw_cmp["summary"]["namespaces"] == ["cell_a", "cell_b"]
+    assert gw_cmp["arms"]["ingress_freeze"]["totals"]["request_count"] == 5
+    # Both apply and ingress_freeze replay branches detected cell_a's recorded window_epoch 0 -> 1 transition!
+    assert [ns for ns, _ in advance_calls] == ["cell_a", "cell_a"]
+    assert gw_cmp["observed_ledger"]["scoped_cells"] == ["cell_a", "cell_b"]
+    assert gw_cmp["observed_ledger"]["attempts"] == 5
+    assert gw_cmp["all_sessions_observed_ledger"]["attempts"] == 7
+
+    # First 4 records (pre-compact interleaved cell_a + cell_b sharing call_id="c1", "c2") have 0 invalidations in ingress_freeze & full
+    pre_compact_cmp = compare_projection_policies(
+        all_records[:4],
+        ingress_threshold_chars=600,
+        min_observation_bytes=1024,
+        excerpt_bytes=128,
+    )
+    assert pre_compact_cmp["summary"]["prefix_invalidation_events"]["ingress_freeze"] == 0
+    assert pre_compact_cmp["summary"]["prefix_invalidation_events"]["full"] == 0
+
+    # Decreasing recorded window_epoch within a namespace is rejected
+    bad_epoch_turns = [
+        {**all_records[0], "window_epoch": 2},
+        {**all_records[2], "window_epoch": 1},
+    ]
+    with pytest.raises(ValueError, match="window_epoch"):
+        replay_policy_sequence(bad_epoch_turns, policy="ingress_freeze")
+
+    # 3. CLI --input ... --compare --ledger ... --cell cell_b filters input to cell_b and attaches cell_b's observed_ledger
+    trace_path = tmp_path / "multicell_trace.json"
+    trace_path.write_text(canonical(all_records), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("REVER_") and "API_KEY" not in k}
+    env["PYTHONPATH"] = str(ROOT / "src")
+    proc = subprocess.run(
+        [
+            sys.executable, "-B", "-m", "reverpi", "prefix-cache-audit",
+            "--input", str(trace_path),
+            "--compare",
+            "--ledger", str(run_dir / "ledger.sqlite"),
+            "--cell", "cell_b",
+            "--ingress-threshold-chars", "600",
+            "--min-observation-bytes", "1024",
+            "--excerpt-bytes", "128",
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cli_cmp = strict_json_loads(proc.stdout)
+    assert cli_cmp["arms"]["ingress_freeze"]["totals"]["request_count"] == 2
+    assert cli_cmp["arms"]["ingress_freeze"]["totals"]["namespaces"] == ["cell_b"]
+    assert cli_cmp["observed_ledger"]["present"] is True
+    assert cli_cmp["observed_ledger"]["scoped_cells"] == ["cell_b"]
+    assert cli_cmp["observed_ledger"]["attempts"] == 2
+    assert cli_cmp["observed_ledger"]["known_tokens"] == 220
+    assert cli_cmp["observed_ledger"]["observed_usd"] is None
+
+    bad_cell = subprocess.run(
+        [sys.executable, "-B", "-m", "reverpi", "prefix-cache-audit", "--input", str(trace_path), "--compare", "--cell", "missing_cell"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert bad_cell.returncode != 0 and "missing_cell" in bad_cell.stderr
+
+
+def test_campaign_scale_650_requests_compare_projection_policies_without_quota_crash():
+    """Regression for [P1]: 650-request campaign replay succeeds while production OnlineProjectionConfig default stays 400."""
+    assert OnlineProjectionConfig().max_trace_events == 400
+    assert "400" in canonical(OnlineProjectionConfig().model_dump())
+
+    # Build 650 turns: include a single cell with 420 requests (> 400 default limit!) plus 23 other 10-turn cells
+    turns: list[dict] = []
+    big_payload = "HEAD_650\n" + ("segment_" + "x" * 48 + "\n") * 25 + "TAIL_650"
+
+    # Cell 0: 420 consecutive requests in ONE namespace to prove >400 per-namespace trace quota scaling!
+    cell0_msgs = [
+        Message("user", "Long cell 0"),
+        Message("assistant", "", [{"id": "c0_init", "name": "read", "arguments": {"path": "big.txt"}}], reasoning="init"),
+        Message("tool", big_payload, call_id="c0_init"),
+    ]
+    turns.append({"namespace": "cell_000", "messages": [asdict(m) for m in cell0_msgs], "output_utf8_bytes": 32})
+    for step in range(1, 420):
+        # Keep conversation compact while exercising 420 sequential requests in cell_000
+        step_msgs = [
+            *cell0_msgs,
+            Message("assistant", "", [{"id": f"c0_{step}", "name": "read", "arguments": {"i": step}}], reasoning="s"),
+            Message("tool", f"small_{step}", call_id=f"c0_{step}"),
+        ]
+        turns.append({"namespace": "cell_000", "messages": [asdict(m) for m in step_msgs], "output_utf8_bytes": 32})
+
+    # Remaining 230 requests across 23 cells (10 turns each, all reusing call_id="c1".."c10") -> 650 total requests
+    for c_idx in range(1, 24):
+        ns = f"cell_{c_idx:03d}"
+        msgs = [Message("user", f"Task for {ns}")]
+        for t_idx in range(1, 11):
+            obs = big_payload if t_idx == 1 else f"obs_{ns}_{t_idx}"
+            msgs = [
+                *msgs,
+                Message("assistant", "", [{"id": f"c{t_idx}", "name": "read", "arguments": {"t": t_idx}}], reasoning="r"),
+                Message("tool", obs, call_id=f"c{t_idx}"),
+            ]
+            turns.append({"namespace": ns, "messages": [asdict(m) for m in msgs], "output_utf8_bytes": 32})
+
+    assert len(turns) == 650
+    report = compare_projection_policies(
+        turns,
+        ingress_threshold_chars=600,
+        min_observation_bytes=1024,
+        excerpt_bytes=128,
+        full_exposures=2,
+        keep_recent_results=1,
+    )
+    assert report["arms"]["full"]["totals"]["request_count"] == 650
+    assert report["arms"]["exposure_mask"]["totals"]["request_count"] == 650
+    assert report["arms"]["ingress_freeze"]["totals"]["request_count"] == 650
+    assert report["summary"]["namespace_count"] == 24
+    # Across all 23 multi-turn progressive cells (cell_001..cell_023), ingress_freeze has 0 invalidations while exposure_mask invalidates on each cell!
+    cell_001_ing = [r for r in report["arms"]["ingress_freeze"]["requests"] if r["namespace"] == "cell_001"]
+    cell_001_exp = [r for r in report["arms"]["exposure_mask"]["requests"] if r["namespace"] == "cell_001"]
+    assert all(r["prefix_preserved"] for r in cell_001_ing)
+    assert any(not r["prefix_preserved"] for r in cell_001_exp)

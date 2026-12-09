@@ -421,7 +421,11 @@ def create_app(provider: Provider, study: StudyConfig, run: Path, *, transport=N
             cached = sessions.claim_compaction(state["id"], body.op, digest(body.model_dump()), body.expected_revision)
             if cached is not None:
                 if projection is not None and study.online_projection.mode == "ingress_freeze":
-                    projection.advance_window(state["id"], compact_op=body.op)
+                    if not projection.has_compact_op(state["id"], body.op):
+                        current_rev = int(sessions.get(state["id"])["revision"])
+                        cached_rev = int(cached["revision"])
+                        if current_rev == cached_rev and projection.window_epoch(state["id"]) < cached_rev:
+                            projection.advance_window(state["id"], compact_op=body.op)
                 return cached
             try:
                 current = sessions.get(state["id"])

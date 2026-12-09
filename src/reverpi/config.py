@@ -154,8 +154,8 @@ class OnlineProjectionConfig(StrictModel):
     excerpt_bytes: int = Field(1024, ge=128, le=8192)
     full_exposures: int = Field(2, ge=1, le=10)
     keep_recent_results: int = Field(1, ge=1, le=100)
-    max_trace_events: int = Field(400, ge=1, le=10000)
-    max_trace_bytes: int = Field(67_108_864, ge=1024, le=1_073_741_824)
+    max_trace_events: int = Field(400, ge=1, le=1_000_000)
+    max_trace_bytes: int = Field(67_108_864, ge=1024, le=17_179_869_184)
     # Who vouches for a live (non-mock) projection run. research_profile admits only
     # the frozen research identities below; operator_declared lets an operator run an
     # UNCERTIFIED model under an explicit capability contract (see online_admission).

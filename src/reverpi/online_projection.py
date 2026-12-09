@@ -121,6 +121,10 @@ class ProjectionStore:
             CREATE TABLE IF NOT EXISTS window_state(
               namespace TEXT PRIMARY KEY,window_epoch INTEGER NOT NULL,
               last_compact_op TEXT,last_sent_sha TEXT,last_op TEXT);
+            CREATE TABLE IF NOT EXISTS window_compact_ops(
+              namespace TEXT NOT NULL,compact_op TEXT NOT NULL,
+              resulting_epoch INTEGER NOT NULL,
+              PRIMARY KEY(namespace,compact_op));
             CREATE TABLE IF NOT EXISTS window_frozen(
               namespace TEXT NOT NULL,window_epoch INTEGER NOT NULL,call_id TEXT NOT NULL,
               meta_sha TEXT NOT NULL,sent_content TEXT NOT NULL,sent_content_sha TEXT NOT NULL,
@@ -159,6 +163,15 @@ class ProjectionStore:
             row = db.execute("SELECT window_epoch FROM window_state WHERE namespace=?", (namespace,)).fetchone()
             return int(row["window_epoch"]) if row is not None else 0
 
+    def has_compact_op(self, namespace: str, compact_op: str) -> bool:
+        safe_id(namespace); safe_id(compact_op)
+        with self.db() as db:
+            row = db.execute(
+                "SELECT 1 FROM window_compact_ops WHERE namespace=? AND compact_op=?",
+                (namespace, compact_op),
+            ).fetchone()
+            return row is not None
+
     def advance_window(self, namespace: str, *, compact_op: str | None = None) -> int:
         """Advance the active compaction window epoch after an explicit /compact commit."""
         safe_id(namespace)
@@ -166,12 +179,24 @@ class ProjectionStore:
             safe_id(compact_op)
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if compact_op is not None:
+                prior = db.execute(
+                    "SELECT resulting_epoch FROM window_compact_ops WHERE namespace=? AND compact_op=?",
+                    (namespace, compact_op),
+                ).fetchone()
+                if prior is not None:
+                    return int(prior["resulting_epoch"])
             unresolved = db.execute("SELECT 1 FROM projection_events WHERE namespace=? AND state!='complete' LIMIT 1", (namespace,)).fetchone()
             if unresolved:
                 raise LabError("operation_in_doubt", "Unresolved online request; cannot advance compaction window")
             row = db.execute("SELECT window_epoch,last_compact_op FROM window_state WHERE namespace=?", (namespace,)).fetchone()
             if compact_op is not None and row is not None and row["last_compact_op"] == compact_op:
-                return int(row["window_epoch"])
+                resulting = int(row["window_epoch"])
+                db.execute(
+                    "INSERT OR IGNORE INTO window_compact_ops(namespace,compact_op,resulting_epoch) VALUES (?,?,?)",
+                    (namespace, compact_op, resulting),
+                )
+                return resulting
             next_epoch = (int(row["window_epoch"]) + 1) if row is not None else 1
             db.execute(
                 "INSERT INTO window_state(namespace,window_epoch,last_compact_op,last_sent_sha,last_op) VALUES (?,?,?,NULL,NULL) "
@@ -179,6 +204,11 @@ class ProjectionStore:
                 "last_compact_op=excluded.last_compact_op,last_sent_sha=NULL,last_op=NULL",
                 (namespace, next_epoch, compact_op),
             )
+            if compact_op is not None:
+                db.execute(
+                    "INSERT INTO window_compact_ops(namespace,compact_op,resulting_epoch) VALUES (?,?,?)",
+                    (namespace, compact_op, next_epoch),
+                )
             return next_epoch
 
     def prepare(self, namespace: str, op: str, payload_sha: str, messages: list[Message],

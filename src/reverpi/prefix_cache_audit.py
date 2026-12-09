@@ -23,7 +23,7 @@ from .ledger import _read_only, read_totals
 from .memory import Archive
 from .online_projection import ObservationMeta, ProjectionStore
 from .protocols import Message, usage_parts, validate_messages
-from .util import canonical, digest, strict_json_loads, unseal_cache
+from .util import canonical, digest, safe_id, strict_json_loads, unseal_cache
 
 SCHEMA = "reverpi.prefix_cache_audit.v1"
 COMPARISON_SCHEMA = "reverpi.prefix_cache_comparison.v1"
@@ -32,6 +32,7 @@ DEFAULT_ALPHA_C: tuple[float, ...] = (0.05, 0.1, 0.2)
 DEFAULT_ALPHA_O: tuple[float, ...] = (2.0, 4.0)
 
 HEADER_KEYS = ("model", "protocol", "effort", "reasoning_effort", "reasoning", "tools")
+MAX_TRACE_BYTES_CEILING = 17_179_869_184
 
 
 def _validate_weights(values: Sequence[float], name: str, *, positive: bool = False) -> list[float]:
@@ -48,6 +49,37 @@ def _validate_weights(values: Sequence[float], name: str, *, positive: bool = Fa
             raise ValueError(f"{name} values must be nonnegative")
         out.append(fv)
     return out
+
+
+def _extract_namespace(entry: Any) -> str | None:
+    if not isinstance(entry, dict):
+        return None
+    ns = entry.get("namespace")
+    cell = entry.get("cell")
+    if ns is not None and cell is not None and ns != cell:
+        raise ValueError("Conflicting namespace and cell fields on request entry")
+    chosen = ns if ns is not None else cell
+    if chosen is None:
+        return None
+    if not isinstance(chosen, str) or not chosen.strip():
+        raise ValueError("Request namespace/cell must be a nonempty string")
+    return safe_id(chosen)
+
+
+def filter_entries_by_cell(entries: Sequence[Any], cell: str | None) -> list[Any]:
+    """Filter request/turn entries to `cell` when entries carry namespace/cell labels."""
+    if not isinstance(entries, (list, tuple)) or not entries:
+        raise ValueError("entries must be a nonempty sequence")
+    if cell is None:
+        return list(entries)
+    target = safe_id(cell)
+    labelled = [_extract_namespace(e) for e in entries]
+    if all(ns is None for ns in labelled):
+        return list(entries)
+    matched = [entry for entry, ns in zip(entries, labelled) if ns == target]
+    if not matched:
+        raise ValueError(f"No requests found for cell {target!r}")
+    return matched
 
 
 def _normalize_item(item: Any) -> dict[str, Any]:
@@ -145,8 +177,15 @@ def _extract_reported_tokens(request: Any) -> tuple[int, int, int] | None:
     return usage_parts(usage) if usage is not None else None
 
 
-def observed_ledger_summary(ledger_path: Path | None, *, cell: str | None = None) -> dict[str, Any]:
+def observed_ledger_summary(
+    ledger_path: Path | None,
+    *,
+    cell: str | None = None,
+    cells: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Read-only observed ledger summary; never creates files or fabricates USD."""
+    if cell is not None and cells is not None:
+        raise ValueError("Specify at most one of cell or cells")
     if ledger_path is None:
         return {
             "present": False,
@@ -161,13 +200,56 @@ def observed_ledger_summary(ledger_path: Path | None, *, cell: str | None = None
             "currency_status": "unknown",
             "observed_usd": None,
         }
-    totals = read_totals(Path(ledger_path), cell)
+    path = Path(ledger_path)
+    scoped_cells: list[str] | None = None
+    if cell is not None:
+        safe_id(cell)
+        totals = read_totals(path, cell)
+        scoped_cells = [cell]
+        clause, args = " WHERE cell=?", (cell,)
+    elif cells is not None:
+        scoped_cells = sorted({safe_id(c) for c in cells})
+        if not scoped_cells:
+            return {
+                "present": True,
+                "scoped_cells": [],
+                "attempts": 0,
+                "known_tokens": 0,
+                "observed_input_tokens": None,
+                "observed_cached_input_tokens": None,
+                "observed_output_tokens": None,
+                "unknown_attempts": 0,
+                "unknown_currency_attempts": 0,
+                "currency_is_fully_known": False,
+                "currency_status": "unknown",
+                "observed_usd": None,
+            }
+        placeholders = ",".join("?" * len(scoped_cells))
+        clause, args = f" WHERE cell IN ({placeholders})", tuple(scoped_cells)
+        with _read_only(path) as db:
+            agg = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(actual_tokens),0), COALESCE(SUM(actual_nano),0),"
+                "COALESCE(SUM(actual_tokens IS NULL),0), COALESCE(SUM(actual_nano IS NULL),0) "
+                "FROM attempts" + clause,
+                args,
+            ).fetchone()
+        totals = {
+            "attempts": int(agg[0]),
+            "known_tokens": int(agg[1]),
+            "known_usd": int(agg[2]) / 1_000_000_000,
+            "unknown_attempts": int(agg[3]),
+            "unknown_currency_attempts": int(agg[4]),
+            "currency_is_fully_known": int(agg[4]) == 0,
+        }
+    else:
+        totals = read_totals(path, None)
+        clause, args = "", ()
+
     obs_in = 0
     obs_cached = 0
     obs_out = 0
     all_usage_parsed = totals["attempts"] > 0 and totals["unknown_attempts"] == 0
-    with _read_only(Path(ledger_path)) as db:
-        clause, args = (" WHERE cell=?", (cell,)) if cell is not None else ("", ())
+    with _read_only(path) as db:
         rows = db.execute("SELECT raw_usage, state FROM attempts" + clause + " ORDER BY id", args).fetchall()
     for row in rows:
         if row["raw_usage"] is None:
@@ -182,7 +264,7 @@ def observed_ledger_summary(ledger_path: Path | None, *, cell: str | None = None
         obs_out += out
         obs_cached += cached
     currency_known = bool(totals["attempts"] > 0 and totals["currency_is_fully_known"])
-    return {
+    summary: dict[str, Any] = {
         "present": True,
         "attempts": totals["attempts"],
         "known_tokens": totals["known_tokens"],
@@ -195,6 +277,9 @@ def observed_ledger_summary(ledger_path: Path | None, *, cell: str | None = None
         "currency_status": "known" if currency_known else "unknown",
         "observed_usd": totals["known_usd"] if currency_known else None,
     }
+    if scoped_cells is not None:
+        summary["scoped_cells"] = scoped_cells
+    return summary
 
 
 def audit_request_sequence(
@@ -206,8 +291,13 @@ def audit_request_sequence(
     unit: Literal["utf8_bytes", "byte_proportional_tokens"] = "utf8_bytes",
     ledger_path: Path | None = None,
     cell: str | None = None,
+    ledger_cells: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute per-request first differing byte offset, reusable prefix kappa_j, and simulated weighted tau."""
+    """Compute per-request first differing byte offset, reusable prefix kappa_j, and simulated weighted tau.
+
+    Prefix reuse is strictly partitioned per `namespace` (cell/session) so adjacent
+    requests from different cells never diff against each other.
+    """
     if not isinstance(requests, (list, tuple)) or not requests:
         raise ValueError("requests must be a nonempty sequence")
     if unit not in {"utf8_bytes", "byte_proportional_tokens"}:
@@ -218,21 +308,22 @@ def audit_request_sequence(
     if any(ac > au for au in au_list for ac in ac_list):
         raise ValueError("Cached weight alpha_c cannot exceed uncached weight alpha_u")
 
-    prev_bytes = b""
-    prev_items: list[bytes] = []
-    prev_header_len = 0
-    prev_L = 0
+    per_ns_state: dict[str | None, tuple[bytes, list[bytes], int, int, int]] = {}
     rows: list[dict[str, Any]] = []
 
     for idx, req in enumerate(requests):
+        ns = _extract_namespace(req)
+        prev_bytes, prev_items, prev_header_len, prev_L, ns_turn = per_ns_state.get(ns, (b"", [], 0, 0, 0))
+        is_first_in_ns = ns_turn == 0
+
         curr_bytes, header_len, curr_items = canonical_request_prefix_bytes(req)
         diff_byte = first_differing_byte_offset(prev_bytes, curr_bytes)
-        header_changed = idx > 0 and diff_byte < max(prev_header_len, header_len)
-        diff_msg = 0 if (idx == 0 or header_changed) else _first_differing_item_index(prev_items, curr_items)
+        header_changed = (not is_first_in_ns) and diff_byte < max(prev_header_len, header_len)
+        diff_msg = 0 if (is_first_in_ns or header_changed) else _first_differing_item_index(prev_items, curr_items)
         reusable_bytes = diff_byte
         prior_bytes_len = len(prev_bytes)
-        prefix_preserved = (idx == 0) or (reusable_bytes == prior_bytes_len)
-        invalidated_bytes = 0 if idx == 0 else (prior_bytes_len - reusable_bytes)
+        prefix_preserved = is_first_in_ns or (reusable_bytes == prior_bytes_len)
+        invalidated_bytes = 0 if is_first_in_ns else (prior_bytes_len - reusable_bytes)
         out_bytes = _extract_output_utf8_bytes(req)
         reported = _extract_reported_tokens(req)
 
@@ -246,16 +337,17 @@ def audit_request_sequence(
             inp_tok, out_tok, _ = reported
             L_j = inp_tok
             o_j = out_tok
-            if idx == 0 or prior_bytes_len == 0 or reusable_bytes == 0:
+            if is_first_in_ns or prior_bytes_len == 0 or reusable_bytes == 0:
                 kappa_j = 0
             elif reusable_bytes == prior_bytes_len:
                 kappa_j = min(L_j, prev_L)
             else:
                 kappa_j = min(L_j, (prev_L * reusable_bytes) // prior_bytes_len)
 
-        rows.append({
+        row: dict[str, Any] = {
             "index": idx,
             "turn": idx + 1,
+            **({"namespace": ns, "namespace_turn": ns_turn + 1} if ns is not None else {}),
             "request_utf8_bytes": len(curr_bytes),
             "prior_request_utf8_bytes": prior_bytes_len,
             "first_differing_byte_offset": diff_byte,
@@ -267,17 +359,16 @@ def audit_request_sequence(
             "kappa_j": kappa_j,
             "uncached_input": L_j - kappa_j,
             "o_j": o_j,
-        })
-        prev_bytes = curr_bytes
-        prev_items = curr_items
-        prev_header_len = header_len
-        prev_L = L_j
+        }
+        rows.append(row)
+        per_ns_state[ns] = (curr_bytes, curr_items, header_len, L_j, ns_turn + 1)
 
     total_L = sum(r["L_j"] for r in rows)
     total_kappa = sum(r["kappa_j"] for r in rows)
     total_uncached = total_L - total_kappa
     total_o = sum(r["o_j"] for r in rows)
-    invalidations = sum(1 for r in rows[1:] if not r["prefix_preserved"])
+    invalidations = sum(1 for r in rows if not r["prefix_preserved"])
+    explicit_namespaces = sorted(n for n in per_ns_state if n is not None)
 
     grid_results: list[dict[str, Any]] = []
     for au in au_list:
@@ -298,6 +389,21 @@ def audit_request_sequence(
                     "per_request_tau": step_taus,
                 })
 
+    effective_ledger_cells = (ledger_cells if (cell is None and ledger_cells is not None)
+                              else (explicit_namespaces if (cell is None and explicit_namespaces) else None))
+    totals_dict: dict[str, Any] = {
+        "request_count": len(rows),
+        "total_L": total_L,
+        "total_kappa": total_kappa,
+        "total_uncached_input": total_uncached,
+        "total_o": total_o,
+        "theoretical_cache_hit_ratio": round(total_kappa / total_L, 6) if total_L > 0 else 0.0,
+        "prefix_invalidation_events": invalidations,
+    }
+    if explicit_namespaces:
+        totals_dict["namespaces"] = explicit_namespaces
+        totals_dict["namespace_count"] = len(explicit_namespaces)
+
     return {
         "schema": SCHEMA,
         "simulated_only": True,
@@ -312,17 +418,13 @@ def audit_request_sequence(
             "alpha_o": ao_list,
         },
         "requests": rows,
-        "totals": {
-            "request_count": len(rows),
-            "total_L": total_L,
-            "total_kappa": total_kappa,
-            "total_uncached_input": total_uncached,
-            "total_o": total_o,
-            "theoretical_cache_hit_ratio": round(total_kappa / total_L, 6) if total_L > 0 else 0.0,
-            "prefix_invalidation_events": invalidations,
-        },
+        "totals": totals_dict,
         "simulated_weighted_tau": grid_results,
-        "observed_ledger": observed_ledger_summary(ledger_path, cell=cell),
+        "observed_ledger": observed_ledger_summary(
+            ledger_path,
+            cell=cell,
+            cells=effective_ledger_cells if cell is None else None,
+        ),
     }
 
 
@@ -350,12 +452,23 @@ def derive_observation_meta(
     ]
 
 
+def _validate_recorded_epoch(turn: dict[str, Any], ns: str, last_recorded_epoch: dict[str, int]) -> int | None:
+    rec_epoch = turn.get("window_epoch")
+    if rec_epoch is None:
+        return None
+    if isinstance(rec_epoch, bool) or not isinstance(rec_epoch, int) or rec_epoch < 0:
+        raise ValueError("window_epoch on request entry must be a nonnegative integer")
+    if ns in last_recorded_epoch and rec_epoch < last_recorded_epoch[ns]:
+        raise ValueError(f"Recorded window_epoch decreased within namespace {ns!r}")
+    return rec_epoch
+
+
 def replay_policy_sequence(
     turns: Sequence[dict[str, Any]],
     *,
     policy: Literal["full", "apply", "ingress_freeze"],
     config: OnlineProjectionConfig | None = None,
-    archive_bytes: int = 67_108_864,
+    archive_bytes: int = 268_435_456,
 ) -> list[dict[str, Any]]:
     """Replay canonical source turns offline under `full`, `apply`, or `ingress_freeze`."""
     if policy not in {"full", "apply", "ingress_freeze"}:
@@ -363,32 +476,66 @@ def replay_policy_sequence(
     if not isinstance(turns, (list, tuple)) or not turns:
         raise ValueError("turns must be a nonempty sequence")
 
+    PASSTHROUGH_KEYS = (*HEADER_KEYS, "output_bytes", "output_utf8_bytes", "response", "usage",
+                        "input_tokens", "output_tokens", "cached_input_tokens")
+
     if policy == "full":
         replayed: list[dict[str, Any]] = []
+        last_recorded_epoch: dict[str, int] = {}
         for idx, turn in enumerate(turns):
+            explicit_ns = _extract_namespace(turn)
+            ns = explicit_ns or "audit_cell"
+            rec_epoch = _validate_recorded_epoch(turn, ns, last_recorded_epoch)
+            if rec_epoch is not None:
+                last_recorded_epoch[ns] = rec_epoch
             raw_msgs = turn.get("source_messages", turn.get("messages"))
             if not isinstance(raw_msgs, list) or not raw_msgs:
                 raise ValueError(f"Turn {idx} lacks messages")
             msgs = [m if isinstance(m, Message) else Message.from_dict(m) for m in raw_msgs]
             validate_messages(msgs)
             entry: dict[str, Any] = {"messages": [asdict(m) for m in msgs]}
-            for k in (*HEADER_KEYS, "output_bytes", "output_utf8_bytes", "response", "usage",
-                      "input_tokens", "output_tokens", "cached_input_tokens"):
+            if explicit_ns is not None:
+                entry["namespace"] = explicit_ns
+            for k in PASSTHROUGH_KEYS:
                 if k in turn and turn[k] is not None:
                     entry[k] = turn[k]
             replayed.append(entry)
         return replayed
 
-    effective_cfg = (config.model_copy(update={"mode": policy})
-                     if config is not None else OnlineProjectionConfig(mode=policy))
+    base = config if config is not None else OnlineProjectionConfig(mode=policy)
+    needed_events = max(base.max_trace_events, len(turns) + 16)
+    needed_trace_bytes = min(
+        MAX_TRACE_BYTES_CEILING,
+        max(base.max_trace_bytes, 1_073_741_824, len(turns) * 2_097_152),
+    )
+    effective_cfg = base.model_copy(update={
+        "mode": policy,
+        "max_trace_events": needed_events,
+        "max_trace_bytes": needed_trace_bytes,
+    })
+    needed_archive_bytes = max(archive_bytes, len(turns) * 1_048_576)
+
     with tempfile.TemporaryDirectory(prefix="reverpi-cache-audit-") as tmp:
         tmp_root = Path(tmp).resolve()
         store = ProjectionStore(tmp_root / "projection.sqlite", effective_cfg)
-        archive = Archive(tmp_root / "archive.sqlite", CompressionConfig(archive_bytes=archive_bytes, recovery_calls=20))
+        archive = Archive(
+            tmp_root / "archive.sqlite",
+            CompressionConfig(archive_bytes=needed_archive_bytes, recovery_calls=20),
+        )
         replayed = []
+        last_recorded_epoch = {}
+        per_ns_turn_seq: dict[str, int] = {}
         for idx, turn in enumerate(turns):
+            explicit_ns = _extract_namespace(turn)
+            ns = explicit_ns or "audit_cell"
+            rec_epoch = _validate_recorded_epoch(turn, ns, last_recorded_epoch)
             if turn.get("compact_before"):
-                store.advance_window("audit_cell", compact_op=f"compact_{idx:04d}")
+                store.advance_window(ns, compact_op=f"compact_{idx:06d}")
+            if rec_epoch is not None:
+                while store.window_epoch(ns) < rec_epoch:
+                    next_ep = store.window_epoch(ns) + 1
+                    store.advance_window(ns, compact_op=f"rec_epoch_{idx:06d}_{next_ep}")
+                last_recorded_epoch[ns] = store.window_epoch(ns)
             raw_msgs = turn.get("source_messages", turn.get("messages"))
             if not isinstance(raw_msgs, list) or not raw_msgs:
                 raise ValueError(f"Turn {idx} lacks messages")
@@ -397,13 +544,16 @@ def replay_policy_sequence(
             if raw_meta is None and isinstance(turn.get("observations"), list):
                 raw_meta = [{k: d[k] for k in ("call_id", "tool_name", "content_sha", "is_error")} for d in turn["observations"]]
             meta = derive_observation_meta(msgs, raw_meta)
-            op = f"turn_{idx:04d}"
-            payload_sha = digest({"op": op, "messages": [asdict(m) for m in msgs], "meta": [m.model_dump() for m in meta]})
-            prepared = store.prepare("audit_cell", op, payload_sha, msgs, meta, archive)
-            store.complete("audit_cell", op)
+            ns_seq = per_ns_turn_seq.get(ns, 0)
+            per_ns_turn_seq[ns] = ns_seq + 1
+            op = f"turn_{idx:06d}_{ns_seq:06d}"
+            payload_sha = digest({"op": op, "ns": ns, "messages": [asdict(m) for m in msgs], "meta": [m.model_dump() for m in meta]})
+            prepared = store.prepare(ns, op, payload_sha, msgs, meta, archive)
+            store.complete(ns, op)
             entry = {"messages": prepared["sent_messages"]}
-            for k in (*HEADER_KEYS, "output_bytes", "output_utf8_bytes", "response", "usage",
-                      "input_tokens", "output_tokens", "cached_input_tokens"):
+            if explicit_ns is not None:
+                entry["namespace"] = explicit_ns
+            for k in PASSTHROUGH_KEYS:
                 if k in turn and turn[k] is not None:
                     entry[k] = turn[k]
             replayed.append(entry)
@@ -424,8 +574,17 @@ def compare_projection_policies(
     alpha_o: Sequence[float] = DEFAULT_ALPHA_O,
     unit: Literal["utf8_bytes", "byte_proportional_tokens"] = "utf8_bytes",
     extra_turns_by_policy: dict[str, Sequence[dict[str, Any]]] | None = None,
+    ledger_path: Path | None = None,
+    cell: str | None = None,
+    ledger_cells: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Compare `full`, exposure-based `apply`, and `ingress_freeze` offline without API credentials."""
+    max_extra = max((len(v) for v in (extra_turns_by_policy or {}).values()), default=0)
+    needed_events = max(400, len(turns) + max_extra + 16)
+    needed_trace_bytes = min(
+        MAX_TRACE_BYTES_CEILING,
+        max(67_108_864, 1_073_741_824, (len(turns) + max_extra) * 2_097_152),
+    )
     base_cfg = OnlineProjectionConfig(
         mode="observe",
         recovery_interface=recovery_interface,
@@ -434,6 +593,8 @@ def compare_projection_policies(
         excerpt_bytes=excerpt_bytes,
         full_exposures=full_exposures,
         keep_recent_results=keep_recent_results,
+        max_trace_events=needed_events,
+        max_trace_bytes=needed_trace_bytes,
     )
     policy_map: tuple[tuple[str, Literal["full", "apply", "ingress_freeze"]], ...] = (
         ("full", "full"),
@@ -474,7 +635,10 @@ def compare_projection_policies(
             "exposure_mask_inverts_vs_full": tau_exp > tau_full,
         })
 
-    return {
+    explicit_namespaces = sorted({ns for ns in (_extract_namespace(t) for t in turns) if ns is not None})
+    effective_ledger_cells = (ledger_cells if (cell is None and ledger_cells is not None)
+                              else (explicit_namespaces if (cell is None and explicit_namespaces) else None))
+    report: dict[str, Any] = {
         "schema": COMPARISON_SCHEMA,
         "simulated_only": True,
         "billing_claim": False,
@@ -496,8 +660,16 @@ def compare_projection_policies(
             "total_kappa": {k: v["totals"]["total_kappa"] for k, v in arms.items()},
             "total_uncached_input": {k: v["totals"]["total_uncached_input"] for k, v in arms.items()},
             "grid_comparison": grid_comparison,
+            **({"namespaces": explicit_namespaces, "namespace_count": len(explicit_namespaces)} if explicit_namespaces else {}),
         },
     }
+    if ledger_path is not None:
+        report["observed_ledger"] = observed_ledger_summary(
+            ledger_path,
+            cell=cell,
+            cells=effective_ledger_cells if cell is None else None,
+        )
+    return report
 
 
 def synthetic_multi_turn_trajectory(*, oversized_chars: int = 24000, small_chars: int = 400) -> list[dict[str, Any]]:
@@ -556,6 +728,8 @@ def _read_projection_records(db_path: Path, *, cell: str | None = None) -> list[
     path = Path(db_path)
     if not path.is_file():
         raise LabError("projection_missing", "No projection.sqlite exists at this path; nothing was created")
+    if cell is not None:
+        safe_id(cell)
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
     try:
         db.row_factory = sqlite3.Row
@@ -590,6 +764,7 @@ def audit_gateway_run(
     records = _read_projection_records(proj_path, cell=cell)
     if not records:
         raise ValueError("No completed projection events found in projection.sqlite")
+    audited_cells = sorted({r["namespace"] for r in records if isinstance(r.get("namespace"), str)})
     if compare:
         report = compare_projection_policies(
             records,
@@ -602,10 +777,16 @@ def audit_gateway_run(
             alpha_c=alpha_c,
             alpha_o=alpha_o,
             unit=unit,
+            ledger_path=ledger_path,
+            cell=cell,
+            ledger_cells=None if cell is not None else audited_cells,
         )
-        report["observed_ledger"] = observed_ledger_summary(ledger_path, cell=cell)
+        if ledger_path is None:
+            report["observed_ledger"] = observed_ledger_summary(None)
+        elif cell is None:
+            report["all_sessions_observed_ledger"] = observed_ledger_summary(ledger_path)
         return report
-    return audit_request_sequence(
+    report = audit_request_sequence(
         records,
         alpha_u=alpha_u,
         alpha_c=alpha_c,
@@ -613,4 +794,8 @@ def audit_gateway_run(
         unit=unit,
         ledger_path=ledger_path,
         cell=cell,
+        ledger_cells=None if cell is not None else audited_cells,
     )
+    if ledger_path is not None and cell is None:
+        report["all_sessions_observed_ledger"] = observed_ledger_summary(ledger_path)
+    return report
