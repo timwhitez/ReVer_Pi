@@ -60,19 +60,27 @@ this bounded default; retrieval does not verify the current workspace.
 
 | Field | Default | Meaning |
 |---|---:|---|
-| `mode` | `off` | `off`, `observe` (record decisions only) or `apply` |
+| `mode` | `off` | `off`, `observe` (record decisions only), `apply`, or `ingress_freeze` (bound oversized observations before first send and freeze prefix bytes within the active compaction window) |
 | `recovery_interface` | `legacy` | `split_v1` enables separate `search_evidence` / `recover_evidence` tools |
-| `min_observation_bytes` | 10240 | Only observations at least this large are candidates |
+| `min_observation_bytes` | 10240 | Byte threshold used by `observe` / `apply` |
+| `ingress_threshold_chars` | 10240 | Character threshold used by `ingress_freeze` before first upstream send |
 | `excerpt_bytes` | 1024 | Bytes retained inline; must be smaller than the threshold |
-| `full_exposures` | 2 | Times an observation stays complete before masking |
-| `keep_recent_results` | 1 | Most recent results never masked |
+| `full_exposures` | 2 | Times an observation stays complete before masking in `observe` / `apply` |
+| `keep_recent_results` | 1 | Most recent results never masked in `observe` / `apply` |
 | `admission` | `research_profile` | Who vouches for a live run: `research_profile` or `operator_declared` (below) |
+
+Screen prefix-cache invalidation and simulated cache-weighted $\tau$ offline (zero API calls, never a billing USD figure):
+
+```bash
+reverpi prefix-cache-audit --demo
+reverpi prefix-cache-audit --run RUN_DIR [--compare] [--out AUDIT_JSON]
+```
 
 ### Online projection admission
 
 `mode: off` is always admitted, and the protocol-only `mock` Provider is admitted for local checks.
-A **live** Provider with `mode: observe` or `apply` must pass one of two admission profiles, checked
-before any file is created or request is sent:
+A **live** Provider with `mode: observe`, `apply`, or `ingress_freeze` must pass one of two admission
+profiles, checked before any file is created or request is sent:
 
 | Profile | Admits | Status |
 |---|---|---|

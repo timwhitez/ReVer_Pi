@@ -115,6 +115,20 @@ def parser():
     ds=sub.add_parser("development-selection",help="Development-only Pareto screen; never reads held-out results")
     ds.add_argument("--run",required=True);ds.add_argument("--out",required=True);ds.add_argument("--baseline",default="full")
     ds.add_argument("--quality-tolerance",type=float,default=0.0)
+    pca=sub.add_parser("prefix-cache-audit",help="Zero-API-key offline prefix-cache replay audit; simulated weighted tau only")
+    pca.add_argument("--input",help="JSON/JSONL file of canonical requests or source turns")
+    pca.add_argument("--run",help="Existing gateway run directory (reads projection.sqlite and ledger.sqlite read-only)")
+    pca.add_argument("--cell",help="Optional session/cell filter when reading --run or --ledger")
+    pca.add_argument("--ledger",help="Optional existing ledger.sqlite for read-only observed token comparison")
+    pca.add_argument("--compare",action="store_true",help="Compare full, exposure-based apply, and ingress_freeze offline")
+    pca.add_argument("--demo",action="store_true",help="Run deterministic synthetic multi-turn trajectory comparison")
+    pca.add_argument("--ingress-threshold-chars",type=int,default=10240)
+    pca.add_argument("--min-observation-bytes",type=int,default=10240)
+    pca.add_argument("--excerpt-bytes",type=int,default=1024)
+    pca.add_argument("--full-exposures",type=int,default=2)
+    pca.add_argument("--keep-recent-results",type=int,default=1)
+    pca.add_argument("--unit",choices=["utf8_bytes","byte_proportional_tokens"],default="utf8_bytes")
+    pca.add_argument("--out",help="Optional JSON output file path")
     return p
 
 
@@ -239,6 +253,67 @@ def execute(args):
     if cmd=="prepare-worker":
         from .launcher import prepare_worker
         return prepare_worker(ROOT,Path(args.out))
+    if cmd=="prefix-cache-audit":
+        from .prefix_cache_audit import (
+            audit_gateway_run,
+            audit_request_sequence,
+            compare_projection_policies,
+            filter_entries_by_cell,
+            load_requests_file,
+            synthetic_multi_turn_trajectory,
+        )
+        sources = sum(bool(x) for x in (args.input, args.run, args.demo))
+        if sources != 1:
+            raise ValueError("Specify exactly one of --input, --run, or --demo")
+        if args.run:
+            report = audit_gateway_run(
+                Path(args.run),
+                cell=args.cell,
+                compare=args.compare,
+                ingress_threshold_chars=args.ingress_threshold_chars,
+                min_observation_bytes=args.min_observation_bytes,
+                excerpt_bytes=args.excerpt_bytes,
+                full_exposures=args.full_exposures,
+                keep_recent_results=args.keep_recent_results,
+                unit=args.unit,
+            )
+        elif args.demo:
+            report = compare_projection_policies(
+                synthetic_multi_turn_trajectory(),
+                ingress_threshold_chars=args.ingress_threshold_chars,
+                min_observation_bytes=args.min_observation_bytes,
+                excerpt_bytes=args.excerpt_bytes,
+                full_exposures=args.full_exposures,
+                keep_recent_results=args.keep_recent_results,
+                unit=args.unit,
+                ledger_path=Path(args.ledger) if args.ledger else None,
+                cell=args.cell,
+            )
+        else:
+            entries = filter_entries_by_cell(load_requests_file(Path(args.input)), args.cell)
+            ledger_path = Path(args.ledger) if args.ledger else None
+            if args.compare:
+                report = compare_projection_policies(
+                    entries,
+                    ingress_threshold_chars=args.ingress_threshold_chars,
+                    min_observation_bytes=args.min_observation_bytes,
+                    excerpt_bytes=args.excerpt_bytes,
+                    full_exposures=args.full_exposures,
+                    keep_recent_results=args.keep_recent_results,
+                    unit=args.unit,
+                    ledger_path=ledger_path,
+                    cell=args.cell,
+                )
+            else:
+                report = audit_request_sequence(
+                    entries,
+                    unit=args.unit,
+                    ledger_path=ledger_path,
+                    cell=args.cell,
+                )
+        if args.out:
+            atomic_write(Path(args.out), canonical(report))
+        return report
     raise ValueError("Unknown command")
 
 

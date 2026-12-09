@@ -146,15 +146,16 @@ class CompressionConfig(StrictModel):
 
 class OnlineProjectionConfig(StrictModel):
     """Opt-in simple request-boundary candidate, not a model-capability claim."""
-    mode: Literal["off", "observe", "apply"] = "off"
+    mode: Literal["off", "observe", "apply", "ingress_freeze"] = "off"
     # Explicit new-generation tool ABI. Legacy replay remains byte-identical.
     recovery_interface: Literal["legacy", "split_v1"] = "legacy"
     min_observation_bytes: int = Field(10240, ge=1024, le=4_000_000)
+    ingress_threshold_chars: int = Field(10240, ge=256, le=4_000_000)
     excerpt_bytes: int = Field(1024, ge=128, le=8192)
     full_exposures: int = Field(2, ge=1, le=10)
     keep_recent_results: int = Field(1, ge=1, le=100)
-    max_trace_events: int = Field(400, ge=1, le=10000)
-    max_trace_bytes: int = Field(67_108_864, ge=1024, le=1_073_741_824)
+    max_trace_events: int = Field(400, ge=1, le=1_000_000)
+    max_trace_bytes: int = Field(67_108_864, ge=1024, le=17_179_869_184)
     # Who vouches for a live (non-mock) projection run. research_profile admits only
     # the frozen research identities below; operator_declared lets an operator run an
     # UNCERTIFIED model under an explicit capability contract (see online_admission).
@@ -164,14 +165,18 @@ class OnlineProjectionConfig(StrictModel):
     def check_projection(self):
         if self.excerpt_bytes >= self.min_observation_bytes:
             raise ValueError("Projection excerpt must be smaller than the observation threshold")
+        if self.excerpt_bytes >= self.ingress_threshold_chars:
+            raise ValueError("Projection excerpt must be smaller than ingress_threshold_chars")
         return self
 
     @model_serializer(mode="wrap")
     def _stable_identity(self, handler):
-        # The default is omitted so frozen research configs keep byte-identical digests.
+        # Defaults added after RC6/RC7 are omitted in legacy modes so frozen research configs keep byte-identical digests.
         data = handler(self)
         if self.admission == "research_profile":
             data.pop("admission", None)
+        if self.mode != "ingress_freeze" and self.ingress_threshold_chars == 10240:
+            data.pop("ingress_threshold_chars", None)
         return data
 
 
@@ -234,8 +239,12 @@ class StudyConfig(StrictModel):
     @model_validator(mode="after")
     def check_methods(self):
         if self.online_projection.mode != "off":
-            if set(self.methods) - {"pi_original", "mask"}:
+            if self.online_projection.mode in {"observe", "apply"} and set(self.methods) - {"pi_original", "mask"}:
                 raise ValueError("Online v1 is one mask candidate with a pi_original baseline, not a new method sweep")
+            if self.online_projection.mode == "ingress_freeze":
+                from .memory import METHODS
+                if set(self.methods) - (set(METHODS) | {"pi_original", "pi_native"}):
+                    raise ValueError("Unknown gateway compression method")
             if self.compression.recovery_calls < 1:
                 raise ValueError("Online projection requires reachable archive recovery")
             if self.split in {"gate", "external"}:

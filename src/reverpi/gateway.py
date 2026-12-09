@@ -336,10 +336,13 @@ def create_app(provider: Provider, study: StudyConfig, run: Path, *, transport=N
     @app.get("/session")
     async def session_info(request: Request):
         state = authenticate(request)
+        online_info = {**study.online_projection.model_dump(),
+                       "mode": "off" if state["method"] == "pi_original" else study.online_projection.mode,
+                       "kind": "request_boundary_observations_not_native_compaction"}
+        if projection is not None and study.online_projection.mode == "ingress_freeze" and state["method"] != "pi_original":
+            online_info["window_epoch"] = projection.window_epoch(state["id"])
         return {"id": state["id"], "method": state["method"], "revision": state["revision"],
-                "online_projection": {**study.online_projection.model_dump(),
-                    "mode": "off" if state["method"] == "pi_original" else study.online_projection.mode,
-                    "kind": "request_boundary_observations_not_native_compaction"},
+                "online_projection": online_info,
                 "model": provider.model, "effort": provider.effort,
                 "effort_mapping": provider.effort_map[provider.effort],
                 "reasoning_style": provider.reasoning_style, "protocol": provider.protocol,
@@ -408,23 +411,42 @@ def create_app(provider: Provider, study: StudyConfig, run: Path, *, transport=N
     async def compact(body: CompactBody, request: Request):
         state = authenticate(request)
         safe_id(body.op)
-        if state["method"] in {"pi_native", "pi_original"} or study.online_projection.mode != "off":
+        if state["method"] in {"pi_native", "pi_original"} or study.online_projection.mode in {"observe", "apply"}:
             raise LabError("native_boundary", "Native Pi owns full-history compaction in this condition")
+        async def execute_compact():
+            if projection is not None and study.online_projection.mode == "ingress_freeze":
+                with projection.db() as db:
+                    if db.execute("SELECT 1 FROM projection_events WHERE namespace=? AND state!='complete' LIMIT 1", (state["id"],)).fetchone():
+                        raise LabError("operation_in_doubt", "Unresolved online request; cannot compact session")
+            cached = sessions.claim_compaction(state["id"], body.op, digest(body.model_dump()), body.expected_revision)
+            if cached is not None:
+                if projection is not None and study.online_projection.mode == "ingress_freeze":
+                    if not projection.has_compact_op(state["id"], body.op):
+                        current_rev = int(sessions.get(state["id"])["revision"])
+                        cached_rev = int(cached["revision"])
+                        if current_rev == cached_rev and projection.window_epoch(state["id"]) < cached_rev:
+                            projection.advance_window(state["id"], compact_op=body.op)
+                return cached
+            try:
+                current = sessions.get(state["id"])
+                previous = Memory.model_validate_json(current["memory"]) if current["memory"] else None
+                memory = await guarded(Compressor(study.compression, archive, client).compress(
+                    body.records, state["method"], cell=state["id"], previous=previous, active_query=body.active_query), request, state["id"])
+                committed = sessions.commit(state["id"], body.op, body.expected_revision, memory)
+                if projection is not None and study.online_projection.mode == "ingress_freeze":
+                    projection.advance_window(state["id"], compact_op=body.op)
+                return committed
+            except BaseException:
+                sessions.failed(state["id"], body.op)
+                raise
         async def work():
             lock = locks.setdefault(state["id"], asyncio.Lock())
             async with lock:
-                cached = sessions.claim_compaction(state["id"], body.op, digest(body.model_dump()), body.expected_revision)
-                if cached is not None:
-                    return cached
-                try:
-                    current = sessions.get(state["id"])
-                    previous = Memory.model_validate_json(current["memory"]) if current["memory"] else None
-                    memory = await guarded(Compressor(study.compression, archive, client).compress(
-                        body.records, state["method"], cell=state["id"], previous=previous, active_query=body.active_query), request, state["id"])
-                    return sessions.commit(state["id"], body.op, body.expected_revision, memory)
-                except BaseException:
-                    sessions.failed(state["id"], body.op)
-                    raise
+                if projection is None:
+                    return await execute_compact()
+                online_lock = online_locks.setdefault(state["id"], asyncio.Lock())
+                async with online_lock:
+                    return await execute_compact()
         return await respond(work)
 
     @app.post("/recover")
