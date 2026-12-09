@@ -69,3 +69,23 @@ def price_delta(full: dict[str, int], projected: dict[str, int]) -> dict[str, An
             "output":projected["output_tokens"]-full["output_tokens"],
             "formula":"(uncached_input*p_uncached + cached_input*p_cached + output*p_output)/1e6",
             "usd":None,"completed_task_saving":None}
+
+
+def simulated_weighted_tau(rows: list[dict[str, Any]], *, alpha_u: float = 1.0,
+                           alpha_c: float = 0.1, alpha_o: float = 2.0) -> dict[str, Any]:
+    """Simulated cache-weighted token index; strictly separate from observed USD billing."""
+    import math
+    for name, val, pos in (("alpha_u", alpha_u, True), ("alpha_c", alpha_c, False), ("alpha_o", alpha_o, False)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be a finite number")
+        if (pos and val <= 0) or (not pos and val < 0):
+            raise ValueError(f"{name} out of bounds")
+    if alpha_c > alpha_u:
+        raise ValueError("alpha_c cannot exceed alpha_u")
+    summary = counts(rows)
+    tau = (float(alpha_u) * summary["uncached_input_tokens"]
+           + float(alpha_c) * summary["cached_input_tokens"]
+           + float(alpha_o) * summary["output_tokens"])
+    return {"alpha_u": float(alpha_u), "alpha_c": float(alpha_c), "alpha_o": float(alpha_o),
+            "simulated_weighted_tau": round(tau, 6), "observed_tokens": summary,
+            "simulated_only": True, "usd": None, "billing_claim": False}

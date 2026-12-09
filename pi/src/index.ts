@@ -196,7 +196,7 @@ export default async function extension(pi: ExtensionAPI) {
   pi.on("session_before_switch", async () => ({cancel:true}));
 
   pi.on("session_before_compact", async (event,ctx) => {
-    if(session.online_projection?.mode && session.online_projection.mode !== "off") return; // Native fallback unchanged across observe/apply.
+    if(session.online_projection?.mode === "observe" || session.online_projection?.mode === "apply") return; // Native fallback unchanged across observe/apply.
     if(["pi_native","pi_original"].includes(session.method)) return; // Actual Pi native compactor, still same Provider gateway.
     if(fatal) return {cancel:true};
     try {

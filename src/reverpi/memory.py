@@ -36,6 +36,17 @@ class Memory(StrictModel):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
+def observation_stats(content: str) -> dict[str, int]:
+    """Exact UTF-8 byte, Unicode codepoint, and line counts for an archived observation."""
+    if not isinstance(content, str):
+        raise TypeError("Observation content must be text")
+    return {
+        "original_bytes": len(content.encode("utf-8")),
+        "total_chars": len(content),
+        "total_lines": len(content.splitlines()),
+    }
+
+
 class Archive:
     """Per-cell content-addressed archive with quota and repeat-safe exact recovery."""
     def __init__(self, path: Path, config: CompressionConfig):
@@ -103,6 +114,10 @@ class Archive:
     def used(self, namespace: str) -> int:
         with self.connect() as db:
             return db.execute("SELECT COALESCE(SUM(bytes),0) FROM blobs WHERE namespace=?", (namespace,)).fetchone()[0]
+
+    def has_blob(self, namespace: str, handle: str) -> bool:
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM blobs WHERE namespace=? AND handle=?", (namespace, handle)).fetchone() is not None
 
     def recover(self, namespace: str, op: str, *, handle: str | None = None,
                 query: str | None = None, start: int = 0, chars: int = 2000) -> dict:

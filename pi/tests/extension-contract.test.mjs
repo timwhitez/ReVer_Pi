@@ -125,3 +125,19 @@ test('split search result stays a historical observation, not a workspace edit',
 test('unknown recovery interface is rejected',async()=>{
  await assert.rejects(setup('mask',{recovery:{interface:'made_up',max_chars:6000,max_calls:3}}),/Unknown recovery interface/);
 });
+test('ingress_freeze sends observation_meta and forwards explicit /compact while observe/apply keep native fallback',async()=>{
+ const hFreeze=await setup('mask',{online_projection:{mode:'ingress_freeze',ingress_threshold_chars:4096}},()=>new Response(JSON.stringify({revision:1,memory:{text:'compacted-window',input_sha:'sha1'}})));
+ try{
+  const model={api:'rever-gateway-v1',provider:'rever-gateway',id:'reasoner'};
+  const stream=hFreeze.provider.streamSimple(model,{messages:[{role:'user',content:'q'}]},{});
+  await stream.finished;
+  assert.deepEqual(hFreeze.calls.at(-1).body.observation_meta,[]);
+  const res=await hFreeze.hooks.session_before_compact({preparation:{messagesToSummarize:[{role:'user',content:'task'}],turnPrefixMessages:[],firstKeptEntryId:'k1',tokensBefore:500},signal:new AbortController().signal},{abort(){throw Error('unexpected abort')},hasUI:false});
+  assert.equal(res.compaction.summary,'compacted-window');
+  assert.equal(hFreeze.calls.filter(c=>c.url.endsWith('/compact')).length,1);
+ }finally{hFreeze.restore();}
+ const hApply=await setup('mask',{online_projection:{mode:'apply'}});
+ try{
+  assert.equal(await hApply.hooks.session_before_compact({},{}),undefined);
+ }finally{hApply.restore();}
+});
