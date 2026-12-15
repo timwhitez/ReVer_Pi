@@ -133,4 +133,6 @@ async def test_real_pi_rpc_acceptance_keeps_read_compact_continue(tmp_path, prov
         assert row['accepted'], row
         assert row['read_tool_replay'] and row['compaction_committed'] and row['post_compaction_response']
         assert report['mock'] and not report['eligible_for_native_gate']
+        from reverpi.launcher import BUILTIN_POSIX_TOOLS
+        assert set(BUILTIN_POSIX_TOOLS) <= {t['function']['name'] for t in captured[0]['tools']}
         assert captured and all('<file name=' not in m.get('content', '') for body in captured for m in body['messages'] if m['role'] == 'user')

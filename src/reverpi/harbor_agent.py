@@ -51,6 +51,10 @@ class ReVerPiAgent(BaseAgent):
     def name():return "reverpi"
     def version(self):return "0.1.0"
 
+    @property
+    def _worker_path(self):
+        return self.runtime+"/reverpi-worker/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
     def _ledger(self):
         # Read frozen budget, never widen it for a benchmark task.
         import sqlite3
@@ -66,9 +70,9 @@ class ReVerPiAgent(BaseAgent):
         with self._ledger().db() as db:
             gateway_sha=json.loads(db.execute("SELECT value FROM meta WHERE key='gateway_code'").fetchone()[0])
         if meta.get("source_sha") != gateway_sha:raise ValueError("Worker and gateway source hashes differ")
-        self.token=self.sessions.create(self.sid,self.method,ttl=min(604800,max(3600,self.wall_seconds+1800)),metadata={"harbor_logs":str(self.logs_dir),"worker":meta})
-        self.logs_dir.mkdir(parents=True,exist_ok=True)
+        token=self.sessions.create(self.sid,self.method,ttl=min(604800,max(3600,self.wall_seconds+1800)),metadata={"harbor_logs":str(self.logs_dir),"worker":meta})
         try:
+            self.logs_dir.mkdir(parents=True,exist_ok=True)
             await environment.upload_file(str(self.worker),self.runtime+".tgz")
             q=shlex.quote
             result=await environment.exec(f"mkdir -p {q(self.runtime)} && tar -xzf {q(self.runtime+'.tgz')} -C {q(self.runtime)} && chmod -R a+rX {q(self.runtime)}",timeout_sec=180)
@@ -76,17 +80,25 @@ class ReVerPiAgent(BaseAgent):
             node=self.runtime+"/reverpi-worker/node/bin/node"
             health=await environment.exec(f"{q(node)} --version",timeout_sec=20)
             if health.return_code!=0:raise RuntimeError("Worker Node ABI/architecture is incompatible with this task environment")
+            # Offline Pi cannot fetch missing search binaries inside a benchmark image.
+            search=await environment.exec(
+                f"export PATH={q(self._worker_path)} && rg --version && "
+                "if command -v fd >/dev/null; then fd --version; else fdfind --version; fi",
+                timeout_sec=20)
+            if search.return_code!=0:raise RuntimeError("Offline Pi requires rg and fd (or fdfind) in the task image")
             ledger=self._ledger()
             with ledger.db() as db:profile=json.loads(db.execute("SELECT value FROM meta WHERE key LIKE 'provider:%'").fetchone()[0])
             self.profile=profile
+            pi_settings=settings(profile["effort"],profile["max_output_tokens"],profile["context_window"],default_tools=BUILTIN_POSIX_TOOLS)
             with tempfile.TemporaryDirectory() as folder:
-                path=Path(folder)/"settings.json";atomic_write(path,canonical(settings(profile["effort"],profile["max_output_tokens"],profile["context_window"],default_tools=BUILTIN_POSIX_TOOLS)))
+                path=Path(folder)/"settings.json";atomic_write(path,canonical(pi_settings))
                 made=await environment.exec(f"mkdir -p {q(self.runtime+'/agent-config')} {q(self.runtime+'/home')} {q(self.runtime+'/logs')}",timeout_sec=10)
                 if made.return_code!=0:raise RuntimeError("Cannot create isolated Pi state")
                 await environment.upload_file(str(path),self.runtime+"/agent-config/settings.json")
-            atomic_write(self.logs_dir/"reverpi_setup.json",canonical({"session":self.sid,"method":self.method,"worker":meta,"status":"ready","pi_settings":settings(profile["effort"],profile["max_output_tokens"],profile["context_window"],default_tools=BUILTIN_POSIX_TOOLS)}))
+            atomic_write(self.logs_dir/"reverpi_setup.json",canonical({"session":self.sid,"method":self.method,"worker":meta,"status":"ready","pi_settings":pi_settings}))
         except BaseException:
             self.sessions.disable(self.sid);raise
+        self.token=token
 
     async def run(self,instruction:str,environment:BaseEnvironment,context:AgentContext):
         if self.started or not self.token:raise RuntimeError("This trial cannot be replayed or run before setup")
@@ -107,7 +119,7 @@ class ReVerPiAgent(BaseAgent):
             env={"HOME":runtime+"/home","PI_CODING_AGENT_DIR":runtime+"/agent-config","PI_OFFLINE":"1",
                  "REVER_GATEWAY_URL":self.gateway_url,"REVER_SESSION_TOKEN":self.token,
                  "REVER_ALLOW_PRIVATE_HTTP":"1","REVER_MAX_TOOLS":str(self.max_tools),"REVER_MAX_TURNS":str(self.max_turns),
-                 "PATH":worker+"/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","NO_COLOR":"1",
+                 "PATH":self._worker_path,"NO_COLOR":"1",
                  "REVER_PROMPT_TRANSPORT":"json_v1"}
             # No verifier or gold is uploaded. Harbor's verifier remains the authority.
             result=await environment.exec("ulimit -f 204800; "+" ".join(map(q,argv))+f" <{q(runtime+'/prompt-input.json')} >{q(runtime+'/logs/events.jsonl')} 2>{q(runtime+'/logs/stderr.log')}",

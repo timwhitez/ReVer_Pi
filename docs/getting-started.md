@@ -15,7 +15,12 @@ cd pi && npm ci && npm run typecheck && cd ..
 ```
 
 `reverpi doctor` reports Python, packages, executables, the code digest and whether Pi is installed.
-It never opens a network connection. With `--provider configs/provider.chat.example.yaml` it also
+For offline `grep` and `find`, check that `executables` lists paths for `rg` and either `fd` or
+`fdfind`. Install ripgrep and fd in each runtime environment, including Harbor task images.
+The worker archive contains Node and Pi. It does not bundle these search programs.
+Harbor stops setup if either search program fails its version check.
+
+The doctor command never opens a network connection. With `--provider configs/provider.chat.example.yaml` it also
 reports whether the configured API-key environment variable is present, the mapped reasoning effort,
 and whether currency pricing is configured — and still makes no request.
 

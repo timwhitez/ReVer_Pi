@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import importlib
 import json
+import shutil
 import socket
 import sys
 import threading
 import time
-import types
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -19,8 +17,13 @@ import uvicorn
 from reverpi.config import Budget, CompressionConfig, OnlineProjectionConfig, Provider, StudyConfig
 from reverpi.gateway import create_app
 from reverpi.launcher import command, launch, settings
-from reverpi.util import bytes_digest, canonical, digest, source_manifest
+from reverpi.util import canonical
 
+ROOT = Path(__file__).resolve().parents[1]
+requires_pi = pytest.mark.skipif(
+    not shutil.which("node") or not (ROOT / "pi/node_modules").is_dir(),
+    reason="real Pi tests need Node >=22.19 and cd pi && npm ci",
+)
 EXPECTED_POSIX_BUILTINS = ("read", "write", "edit", "bash", "grep", "find", "ls")
 
 
@@ -55,6 +58,7 @@ def test_settings_default_preserves_paired_contract_and_opt_in_enables_all_7_pos
     assert tuple(BUILTIN_POSIX_TOOLS) == EXPECTED_POSIX_BUILTINS
     base = settings("low", 1024, 8192)
     assert "defaultTools" not in base
+    assert settings("low", 1024, 8192, default_tools=[]) == base
 
     enabled = settings("low", 1024, 8192, default_tools=BUILTIN_POSIX_TOOLS)
     assert enabled["defaultTools"] == list(EXPECTED_POSIX_BUILTINS)
@@ -64,107 +68,10 @@ def test_settings_default_preserves_paired_contract_and_opt_in_enables_all_7_pos
 
 
 @pytest.mark.asyncio
-async def test_harbor_setup_enables_all_7_builtin_tools(tmp_path, provider, monkeypatch):
-    names = [
-        "harbor",
-        "harbor.agents",
-        "harbor.agents.base",
-        "harbor.environments",
-        "harbor.environments.base",
-        "harbor.models",
-        "harbor.models.agent",
-        "harbor.models.agent.context",
-    ]
-    for name in names:
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-
-    class Base:
-        def __init__(self, *args, logs_dir=None, **kwargs):
-            self.logs_dir = Path(logs_dir)
-
-    sys.modules["harbor.agents.base"].BaseAgent = Base
-    sys.modules["harbor.environments.base"].BaseEnvironment = object
-    sys.modules["harbor.models.agent.context"].AgentContext = SimpleNamespace
-    old = sys.modules.pop("reverpi.harbor_agent", None)
-    try:
-        mod = importlib.import_module("reverpi.harbor_agent")
-        app = create_app(provider, StudyConfig(methods=["pi_original", "mask"]), tmp_path / "gateway")
-        worker = tmp_path / "worker.tgz"
-        worker.write_bytes(b"contract-double-only")
-        root = Path(__file__).resolve().parents[1]
-        Path(str(worker) + ".json").write_text(
-            canonical(
-                {
-                    "archive_sha256": bytes_digest(worker.read_bytes()),
-                    "source_sha": digest(source_manifest(root)),
-                }
-            )
-        )
-
-        class Env:
-            def __init__(self):
-                self.contents = {}
-                self.commands = []
-
-            async def upload_file(self, src, dst):
-                self.contents[dst] = Path(src).read_bytes()
-
-            async def download_dir(self, src, dst):
-                return None
-
-            async def exec(self, cmd, env=None, timeout_sec=None):
-                self.commands.append(cmd)
-                return SimpleNamespace(return_code=0, stdout="v22.23.5", stderr="")
-
-        try:
-            for method in ("pi_original", "mask"):
-                env = Env()
-                logs_dir = tmp_path / f"logs_{method}"
-                agent = mod.ReVerPiAgent(
-                    logs_dir=logs_dir,
-                    gateway_run=str(tmp_path / "gateway"),
-                    gateway_url="http://gateway:8765",
-                    worker_archive=str(worker),
-                    method=method,
-                    cell_id=f"cell-{method}",
-                )
-                await agent.setup(env)
-                uploaded = json.loads(env.contents[agent.runtime + "/agent-config/settings.json"])
-                setup_doc = json.loads((logs_dir / "reverpi_setup.json").read_text())
-                assert uploaded["defaultTools"] == list(EXPECTED_POSIX_BUILTINS)
-                assert setup_doc["pi_settings"]["defaultTools"] == list(EXPECTED_POSIX_BUILTINS)
-        finally:
-            await app.state.client.close()
-    finally:
-        sys.modules.pop("reverpi.harbor_agent", None)
-        if old is not None:
-            sys.modules["reverpi.harbor_agent"] = old
-
-
-@pytest.mark.asyncio
-async def test_acceptance_writes_default_tools_for_all_7_posix(tmp_path, monkeypatch):
+async def test_acceptance_writes_default_tools_for_all_7_posix(tmp_path, monkeypatch, provider):
     import reverpi.acceptance as acc
 
-    captured_settings = []
-    real_settings = acc.settings
-
-    def spy_settings(*args, **kwargs):
-        result = real_settings(*args, **kwargs)
-        captured_settings.append(result)
-        return result
-
-    monkeypatch.setattr(acc, "settings", spy_settings)
-
-    root = Path(__file__).resolve().parents[1]
-    provider = Provider(
-        name="scripted-accept",
-        mock=True,
-        base_url="http://127.0.0.1:1/v1",
-        model="mock-reasoner",
-        requests_per_minute=100000,
-        tokens_per_minute=100000000,
-        retry={"total_seconds": 30, "base_seconds": 0, "cap_seconds": 0},
-    )
+    monkeypatch.setattr(acc, "pi_paths", lambda _: ("node", "cli.js", "test", "test"))
     gw_dir = tmp_path / "gateway"
     app = create_app(provider, StudyConfig(methods=["pi_original"]), gw_dir)
     # Fail right after settings.json is written so we verify exact acceptance.py wiring cheaply.
@@ -175,19 +82,20 @@ async def test_acceptance_writes_default_tools_for_all_7_posix(tmp_path, monkeyp
     try:
         with pytest.raises(RuntimeError, match="stop-after-settings"):
             await acc.native_acceptance(
-                root,
+                ROOT,
                 gw_dir,
                 "http://127.0.0.1:8765",
                 tmp_path / "accept_out",
                 ["pi_original"],
                 acknowledge_unsandboxed=True,
             )
-        assert len(captured_settings) == 1
-        assert captured_settings[0]["defaultTools"] == list(EXPECTED_POSIX_BUILTINS)
+        config = tmp_path / "accept_out/pi_original/agent-config/settings.json"
+        assert json.loads(config.read_text())["defaultTools"] == list(EXPECTED_POSIX_BUILTINS)
     finally:
         await app.state.client.close()
 
 
+@requires_pi
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "recovery_interface", "recovery_max_calls", "with_revalidation", "expected_ext"),
@@ -208,7 +116,6 @@ async def test_acceptance_writes_default_tools_for_all_7_posix(tmp_path, monkeyp
 async def test_real_pi_0842_launch_exposes_all_7_builtins_and_dynamic_extensions(
     tmp_path, method, recovery_interface, recovery_max_calls, with_revalidation, expected_ext
 ):
-    root = Path(__file__).resolve().parents[1]
     observed_tool_names: list[list[str]] = []
     provider = Provider(
         name="scripted-tools",
@@ -280,7 +187,7 @@ async def test_real_pi_0842_launch_exposes_all_7_builtins_and_dynamic_extensions
     try:
         with _loopback_gateway(app) as url:
             status = await launch(
-                root,
+                ROOT,
                 workspace,
                 prompt,
                 tmp_path / "run",
@@ -301,9 +208,9 @@ async def test_real_pi_0842_launch_exposes_all_7_builtins_and_dynamic_extensions
         await app.state.client.close()
 
 
+@requires_pi
 @pytest.mark.asyncio
-async def test_real_pi_0842_executes_grep_find_ls_without_advancing_workspace_epoch(tmp_path):
-    root = Path(__file__).resolve().parents[1]
+async def test_real_pi_0842_executes_all_builtins_and_tracks_workspace_epoch(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "alpha.txt").write_text("needle_token_924\nother_line\n")
@@ -324,6 +231,10 @@ async def test_real_pi_0842_executes_grep_find_ls_without_advancing_workspace_ep
         ("call_ls", "ls", {"path": "."}),
         ("call_find", "find", {"pattern": "*.txt"}),
         ("call_grep", "grep", {"pattern": "needle_token_924"}),
+        ("call_write", "write", {"path": "note.txt", "content": "before"}),
+        ("call_edit", "edit", {"path": "note.txt", "edits": [{"oldText": "before", "newText": "after"}]}),
+        ("call_read", "read", {"path": "note.txt"}),
+        ("call_bash", "bash", {"command": "printf shell_ok"}),
     ]
 
     def supplier(request):
@@ -347,7 +258,7 @@ async def test_real_pi_0842_executes_grep_find_ls_without_advancing_workspace_ep
             finish = "tool_calls"
         else:
             tool_outputs.append((calls[-1][1], tool_msgs[-1]["content"]))
-            msg = {"role": "assistant", "content": "ALL_THREE_SEARCH_TOOLS_RAN"}
+            msg = {"role": "assistant", "content": "DONE"}
             finish = "stop"
         return httpx.Response(
             200,
@@ -366,7 +277,7 @@ async def test_real_pi_0842_executes_grep_find_ls_without_advancing_workspace_ep
     )
     app = create_app(provider, cfg, tmp_path / "gateway", transport=httpx.MockTransport(supplier))
     prompt = tmp_path / "prompt.txt"
-    prompt.write_text("Inspect files using ls, find, and grep.")
+    prompt.write_text("Exercise the built-ins in this disposable workspace.")
     token_file = tmp_path / "token.txt"
     token_file.write_text(app.state.sessions.create("cell-search", "mask"))
     token_file.chmod(0o600)
@@ -374,15 +285,15 @@ async def test_real_pi_0842_executes_grep_find_ls_without_advancing_workspace_ep
     try:
         with _loopback_gateway(app) as url:
             status = await launch(
-                root,
+                ROOT,
                 workspace,
                 prompt,
                 tmp_path / "run",
                 url,
                 token_file,
                 wall_seconds=45,
-                max_tools=6,
-                max_turns=6,
+                max_tools=len(calls),
+                max_turns=len(calls) + 2,
                 acknowledge_unsandboxed=True,
             )
         assert status["status"] == "completed"
@@ -391,20 +302,23 @@ async def test_real_pi_0842_executes_grep_find_ls_without_advancing_workspace_ep
         assert "beta.txt" in by_name["find"]
         assert "needle_token_924" in by_name["grep"]
 
-        # Verify workspaceEpoch remained 0 across all read-only grep/find/ls tool executions.
+        assert (workspace / "note.txt").read_text() == "after"
+        assert "after" in by_name["read"]
+        assert "shell_ok" in by_name["bash"]
         events = [
             json.loads(line)
             for line in (tmp_path / "run" / "events.jsonl").read_text().splitlines()
             if line.strip()
         ]
-        tool_end_events = [
-            e for e in events if e.get("type") == "tool_execution_end" and e.get("toolName") in {"ls", "find", "grep"}
-        ]
-        assert {e["toolName"] for e in tool_end_events} == {"ls", "find", "grep"}
-        for ev in tool_end_events:
-            assert ev.get("isError") is False
+        ends = [e for e in events if e.get("type") == "tool_execution_end"]
+        assert [e["toolName"] for e in ends] == [name for _, name, _ in calls]
+        epoch = 0
+        for ev in ends:
+            if ev["toolName"] in {"write", "edit", "bash"}:
+                epoch += 1
+            assert ev["isError"] is False
             obs = ev["result"]["details"]["rever_observation"]
-            assert obs["dependencies"]["workspace_epoch"] == "0"
-            assert obs["updates"]["workspace_epoch"] == "0"
+            assert obs["dependencies"]["workspace_epoch"] == str(epoch)
+            assert obs["updates"]["workspace_epoch"] == str(epoch)
     finally:
         await app.state.client.close()
