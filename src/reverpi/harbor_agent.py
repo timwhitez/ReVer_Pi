@@ -17,7 +17,7 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from .gateway import Sessions
-from .launcher import command, settings, prompt_input
+from .launcher import BUILTIN_POSIX_TOOLS, command, settings, prompt_input
 from .ledger import Ledger
 from .protocols import usage_parts
 from .config import Budget
@@ -80,11 +80,11 @@ class ReVerPiAgent(BaseAgent):
             with ledger.db() as db:profile=json.loads(db.execute("SELECT value FROM meta WHERE key LIKE 'provider:%'").fetchone()[0])
             self.profile=profile
             with tempfile.TemporaryDirectory() as folder:
-                path=Path(folder)/"settings.json";atomic_write(path,canonical(settings(profile["effort"],profile["max_output_tokens"],profile["context_window"])))
+                path=Path(folder)/"settings.json";atomic_write(path,canonical(settings(profile["effort"],profile["max_output_tokens"],profile["context_window"],default_tools=BUILTIN_POSIX_TOOLS)))
                 made=await environment.exec(f"mkdir -p {q(self.runtime+'/agent-config')} {q(self.runtime+'/home')} {q(self.runtime+'/logs')}",timeout_sec=10)
                 if made.return_code!=0:raise RuntimeError("Cannot create isolated Pi state")
                 await environment.upload_file(str(path),self.runtime+"/agent-config/settings.json")
-            atomic_write(self.logs_dir/"reverpi_setup.json",canonical({"session":self.sid,"method":self.method,"worker":meta,"status":"ready","pi_settings":settings(profile["effort"],profile["max_output_tokens"],profile["context_window"])}))
+            atomic_write(self.logs_dir/"reverpi_setup.json",canonical({"session":self.sid,"method":self.method,"worker":meta,"status":"ready","pi_settings":settings(profile["effort"],profile["max_output_tokens"],profile["context_window"],default_tools=BUILTIN_POSIX_TOOLS)}))
         except BaseException:
             self.sessions.disable(self.sid);raise
 

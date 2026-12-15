@@ -44,14 +44,20 @@ def pi_paths(root: Path):
     return node,cli,version,installed
 
 
-def settings(effort: str, max_output_tokens: int, context_window: int = 131072):
+BUILTIN_POSIX_TOOLS: tuple[str, ...] = ("read", "write", "edit", "bash", "grep", "find", "ls")
+
+
+def settings(effort: str, max_output_tokens: int, context_window: int = 131072, *, default_tools=None):
     reserve = max(max_output_tokens + 1024, min(16384, context_window // 4))
     if reserve >= context_window:
         raise ValueError("Model context is too small for the frozen output reservation")
     keep = min(20000, max(256, (context_window - reserve) // 2))
-    return {"defaultProvider":"rever-gateway","defaultThinkingLevel":effort,"quietStartup":True,
-            "retry":{"enabled":False,"maxRetries":0,"provider":{"maxRetries":0}},
-            "compaction":{"enabled":True,"reserveTokens":reserve,"keepRecentTokens":keep}}
+    payload = {"defaultProvider":"rever-gateway","defaultThinkingLevel":effort,"quietStartup":True,
+               "retry":{"enabled":False,"maxRetries":0,"provider":{"maxRetries":0}},
+               "compaction":{"enabled":True,"reserveTokens":reserve,"keepRecentTokens":keep}}
+    if default_tools is not None:
+        payload["defaultTools"] = list(default_tools)
+    return payload
 
 
 def command(node, cli, extension, session_path, model, effort, *, mode="json"):
@@ -141,7 +147,7 @@ async def launch(root: Path,cwd: Path,prompt: Path,out: Path,gateway: str,token_
         if info["revision"]!=0 or info["accounting"]["attempts"]:
             raise ValueError("The session is not fresh")
         (out/"home").mkdir(mode=0o700);(out/"agent-config").mkdir(mode=0o700)
-        atomic_write(out/"agent-config/settings.json",canonical(settings(info["effort"],info["max_output_tokens"],info["context_window"])))
+        atomic_write(out/"agent-config/settings.json",canonical(settings(info["effort"],info["max_output_tokens"],info["context_window"],default_tools=BUILTIN_POSIX_TOOLS)))
         atomic_write(out/"prompt.txt",task)
         atomic_write(out/"prompt-input.json",encoded_task)
         state={"status":"starting","task_sha":digest(task),"method":info["method"],"model":info["model"],

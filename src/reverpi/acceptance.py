@@ -16,7 +16,7 @@ from .config import Budget
 from .errors import LabError
 from .processes import stop_process_group
 from .gateway import Sessions
-from .launcher import pi_paths,command,settings,isolated_env
+from .launcher import BUILTIN_POSIX_TOOLS,pi_paths,command,settings,isolated_env
 from .ledger import Ledger
 from .util import atomic_write,canonical,digest,source_manifest,process_lock
 
@@ -117,7 +117,7 @@ async def native_acceptance(root:Path, gateway_run:Path, gateway_url:str, out:Pa
             workspace=folder/'workspace';workspace.mkdir();(folder/'home').mkdir();(folder/'agent-config').mkdir()
             nonce=secrets.token_hex(12)
             atomic_write(workspace/'probe.txt','secret_nonce='+nonce+'\n'+''.join(f'unrelated_canary_{i}={digest([sid,i])}\n' for i in range(32)))
-            st=settings(profile['effort'],profile['max_output_tokens'],profile['context_window'])
+            st=settings(profile['effort'],profile['max_output_tokens'],profile['context_window'],default_tools=BUILTIN_POSIX_TOOLS)
             st['compaction']['keepRecentTokens']=128
             atomic_write(folder/'agent-config/settings.json',canonical(st))
             token=sessions.create(sid,method,ttl=min(604800,deadline*6+60))
