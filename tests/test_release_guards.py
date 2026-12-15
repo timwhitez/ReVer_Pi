@@ -45,8 +45,9 @@ def harbor_double(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_harbor_adapter_setup_run_and_revoke_with_explicit_doubles(tmp_path,provider,harbor_double):
-    app=create_app(provider,StudyConfig(methods=['mask']),tmp_path/'gateway')
+@pytest.mark.parametrize("method", ["pi_original", "mask"])
+async def test_harbor_adapter_setup_run_and_revoke_with_explicit_doubles(tmp_path,provider,harbor_double,method):
+    app=create_app(provider,StudyConfig(methods=[method]),tmp_path/'gateway')
     worker=tmp_path/'worker.tgz';worker.write_bytes(b'not-a-real-tar: contract-double-only')
     from reverpi.util import source_manifest
     root=Path(__file__).resolve().parents[1]
@@ -58,10 +59,13 @@ async def test_harbor_adapter_setup_run_and_revoke_with_explicit_doubles(tmp_pat
         async def exec(self,command,env=None,timeout_sec=None):
             self.commands.append(command);self.envs.append(env)
             return SimpleNamespace(return_code=0,stdout='v22.19.0',stderr='')
-    e=Env();context=SimpleNamespace();agent=harbor_double(logs_dir=tmp_path/'logs',gateway_run=str(tmp_path/'gateway'),gateway_url='http://gateway:8765',worker_archive=str(worker),method='mask',cell_id='contract-cell')
+    e=Env();context=SimpleNamespace();agent=harbor_double(logs_dir=tmp_path/'logs',gateway_run=str(tmp_path/'gateway'),gateway_url='http://gateway:8765',worker_archive=str(worker),method=method,cell_id='contract-cell')
     # Exercise shell quoting in the consumer without claiming a real container.
     agent.runtime="/tmp/synthetic runtime with 'quote"
     await agent.setup(e)
+    uploaded=json.loads(e.contents[agent.runtime+'/agent-config/settings.json'])
+    assert uploaded == json.loads((tmp_path/'logs/reverpi_setup.json').read_text())['pi_settings']
+    assert uploaded['defaultTools'] == ['read','write','edit','bash','grep','find','ls']
     instruction="\t\nFix the owned 中文😀 task.\r\n@literal --not-an-option  "
     await agent.run(instruction,e,context)
     assert context.cost_usd is None
@@ -72,12 +76,44 @@ async def test_harbor_adapter_setup_run_and_revoke_with_explicit_doubles(tmp_pat
     import shlex
     assert e.contents[agent.runtime+'/prompt.txt'] == instruction.encode('utf-8')
     assert json.loads(e.contents[agent.runtime+'/prompt-input.json']) == {'schema':1,'prompt':instruction}
+    assert any('rg --version' in cmd and 'fdfind --version' in cmd for cmd in e.commands)
     run=e.commands[-1]
     assert '<'+shlex.quote(agent.runtime+'/prompt-input.json') in run
     assert ' --print ' in run and '@'+agent.runtime not in run and instruction not in run
     assert e.envs[-1]['REVER_PROMPT_TRANSPORT']=='json_v1'
     with pytest.raises(RuntimeError,match='replayed'):await agent.run('x',e,context)
     await app.state.client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["rg", "fd"])
+async def test_harbor_missing_search_tools_revokes_before_ready(tmp_path,provider,harbor_double,monkeypatch,missing):
+    from reverpi.util import source_manifest
+    import subprocess
+    monkeypatch.setattr(harbor_double, "_worker_path", str(tmp_path))
+    (tmp_path / ("rg" if missing == "fd" else "fd")).symlink_to("/bin/true")
+    app=create_app(provider,StudyConfig(methods=['mask']),tmp_path/'gateway')
+    worker=tmp_path/'worker.tgz';worker.write_bytes(b'contract-double-only')
+    root=Path(__file__).resolve().parents[1]
+    Path(str(worker)+'.json').write_text(canonical({'archive_sha256':bytes_digest(worker.read_bytes()),'source_sha':digest(source_manifest(root))}))
+    class Env:
+        async def upload_file(self,a,b):pass
+        async def exec(self,command,env=None,timeout_sec=None):
+            if 'rg --version' in command:
+                result=subprocess.run(["/bin/sh", "-c", command], timeout=timeout_sec)
+                return SimpleNamespace(return_code=result.returncode)
+            return SimpleNamespace(return_code=0)
+    agent=harbor_double(logs_dir=tmp_path/'logs',gateway_run=str(tmp_path/'gateway'),
+                        gateway_url='http://gateway:8765',worker_archive=str(worker),method='mask')
+    try:
+        with pytest.raises(RuntimeError, match='rg and fd'):
+            await agent.setup(Env())
+        assert not (tmp_path/'logs/reverpi_setup.json').exists()
+        assert agent.sessions.get(agent.sid)['disabled']
+        with pytest.raises(RuntimeError, match='before setup'):
+            await agent.run("test",Env(),SimpleNamespace())
+        assert app.state.ledger.totals()['attempts']==0
+    finally:await app.state.client.close()
 
 
 @pytest.mark.asyncio

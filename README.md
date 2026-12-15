@@ -50,6 +50,8 @@ Four rules hold across all of them:
 
 - Python 3.11+ with the dependencies in `pyproject.toml` (`pip install -e .`), pinned by `requirements.lock`
 - Node.js 22.19+ and Pi `@earendil-works/pi-coding-agent@0.84.2` (installed by `cd pi && npm ci`)
+- Install ripgrep (`rg`) and `fd` (or `fdfind`) on the runtime PATH for Pi's `grep` and `find`.
+  Pi runs offline and cannot download them. Harbor checks the task image before marking it ready.
 
 ## Documentation
 

@@ -30,7 +30,7 @@ def doctor(args):
         try: packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError: packages[name] = None
     info = {"python":sys.version.split()[0],"platform":platform.platform(),"packages":packages,
-            "executables":{n:shutil.which(n) for n in ("node","npm","docker","harbor")},
+            "executables":{n:shutil.which(n) for n in ("node","npm","docker","harbor","rg","fd","fdfind")},
             "network_called":False,"code_sha":digest(source_manifest(ROOT)),
             "pi_package_installed":(ROOT/"pi/node_modules/@earendil-works/pi-coding-agent/package.json").exists()}
     p=load(args.provider,Provider) if args.provider else None

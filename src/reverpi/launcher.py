@@ -55,7 +55,7 @@ def settings(effort: str, max_output_tokens: int, context_window: int = 131072, 
     payload = {"defaultProvider":"rever-gateway","defaultThinkingLevel":effort,"quietStartup":True,
                "retry":{"enabled":False,"maxRetries":0,"provider":{"maxRetries":0}},
                "compaction":{"enabled":True,"reserveTokens":reserve,"keepRecentTokens":keep}}
-    if default_tools is not None:
+    if default_tools:
         payload["defaultTools"] = list(default_tools)
     return payload
 

@@ -11,6 +11,7 @@ finishes with a healthy gateway and an accounted attempt, and no credential is w
 - Do not patch, fork or vendor Pi. The extension must load through Pi's public package interface.
 - Use Python 3.11+ and Node 22.19+, with Pi `@earendil-works/pi-coding-agent@0.84.2`. A different Pi
   version is a compatibility change: re-run the full suite before use.
+- Check that `rg` and either `fd` or `fdfind` are available on PATH for offline search.
 - Never print, log, commit or upload a secret. Check *whether* a credential exists, never its value.
 - Keep provider settings in a git-ignored `configs/provider.local.yaml`; keep study settings in
   `configs/`. Do not commit run directories.
@@ -29,7 +30,7 @@ pip install -e '.[test]'            # the test extra is required for scripts/run
 cd pi && npm ci && npm run typecheck && npm test && cd ..
 ```
 
-Require exit 0 from the typecheck and the Pi test suite (116 tests). `npm ci` is the only network step.
+Require exit 0 from the typecheck and the Pi test suite. Both pip and npm may need network access.
 
 ## Phase 2 — verify offline behaviour
 
